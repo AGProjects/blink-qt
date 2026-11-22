@@ -1,3 +1,23 @@
+blink (7.4.0) unstable; urgency=medium
+
+  * Added Join Podcast with stereo audio over WebRTC
+  * Added Do Not Disturb while on air in a podcast
+  * Show WebRTC conferences in the audio drawer with their participants
+  * Put WebRTC conferences on hold when another call takes the focus
+  * Do not open the video window for a podcast joined without video
+  * Added Mixer button to the video conference window
+  * Show video conferences and their participants in AG CuteMusic's mixer
+  * Added muting participants and leaving conferences from AG CuteMusic
+  * Added auto-redial of calls and podcasts from AG CuteMusic
+  * Show RTT and packet loss of video conferences in AG CuteMusic's mixer
+  * Removed the mono/stereo choice from Join Conference
+  * Fix stereo audio sent to WebRTC conferences
+  * Fix conference audio level meters being slow and too high
+  * Fix mono participants shown with two audio level meters
+  * Fix exception when no outgoing IP address is available
+
+ -- Adrian Georgescu <ag@ag-projects.com>  Sun, 22 Nov 2026 10:17:00 -0300
+
 blink (7.3.1) unstable; urgency=medium
 
   * Show a warning when AG CuteMusic Podcast Mixer is the audio device

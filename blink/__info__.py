@@ -5,7 +5,7 @@ __project__ = "blink"
 __summary__ = "Blink Qt"
 __webpage__ = "https://icanblink.com/"
 
-__version__ = "7.3.1"
+__version__ = "7.4.0"
 
 __date__ = "Nov 17th, 2026"
 
