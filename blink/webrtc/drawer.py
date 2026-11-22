@@ -16,7 +16,7 @@ import time
 
 from datetime import timedelta
 
-from PyQt6.QtCore import QObject, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
@@ -24,6 +24,7 @@ from blink.logging import ActivityLog
 from blink.resources import Resources
 from blink.sessions import AudioSessionWidget
 from blink.util import translate
+from blink.widgets.buttons import MiddleSegment, SegmentButton
 from blink.widgets.labels import Status
 
 
@@ -176,14 +177,22 @@ class RoomAudioTile(QObject):
         layout.addWidget(self.participants)
         widget = self.widget
         widget.record_button.hide()
-        widget.info_button.setIcon(QIcon(Resources.get('icons/video.png')))
-        widget.info_button.setToolTip(translate('sessions', 'Show the video conference window'))
+        # the info button as a SIP call's (its own icon): the room's Conference info, with its audio graphs; the room's
+        # window from a button of its own, right of it
+        widget.info_button.setToolTip(translate('sessions', 'Conference info: participants, round trip and loss'))
+        self.window_button = SegmentButton(widget)
+        self.window_button.setFixedSize(QSize(22, 22))
+        self.window_button.type = MiddleSegment
+        self.window_button.setIcon(QIcon(Resources.get('icons/video.png')))
+        self.window_button.setToolTip(translate('sessions', 'Show the video conference window'))
+        widget.button_layout.insertWidget(widget.button_layout.indexOf(widget.info_button) + 1, self.window_button)
         widget.mute_button.show()
         widget.mute_button.setToolTip(translate('sessions', 'Mute the microphone in the conference'))
         widget.hold_button.setToolTip(translate('sessions', 'Put the conference on hold'))
         widget.hangup_button.setToolTip(translate('sessions', 'Leave the conference'))
         widget.hangup_button.setEnabled(True)
-        widget.info_button.clicked.connect(self._SH_WindowButtonClicked)
+        widget.info_button.clicked.connect(self._SH_InfoButtonClicked)
+        self.window_button.clicked.connect(self._SH_WindowButtonClicked)
         widget.mute_button.clicked.connect(self._SH_MuteButtonClicked)
         widget.hold_button.clicked.connect(self._SH_HoldButtonClicked)
         widget.hangup_button.clicked.connect(self.hangup)
@@ -218,6 +227,12 @@ class RoomAudioTile(QObject):
         self.update()
         if state == 'terminated':
             self.owner.remove(self)
+
+    def _SH_InfoButtonClicked(self, *args):
+        # (an audio-only podcast's window is made, not shown: the panel is placed beside where it would be)
+        from blink.webrtc.infopanel import ConferenceInfoPanel
+        from blink.webrtc.videoroomwindow import VideoroomWindow
+        ConferenceInfoPanel.show_for(VideoroomWindow.for_session(self.session))
 
     def _SH_WindowButtonClicked(self, *args):
         from blink.webrtc.videoroomwindow import VideoroomWindow
