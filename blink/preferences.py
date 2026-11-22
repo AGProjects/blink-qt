@@ -889,7 +889,8 @@ class PreferencesWindow(base_class, ui_class, metaclass=QSingleton):
         self.audio_input_device_button.addItem(translate('preferences_window', 'System Default'), 'system_default')
         self.audio_input_device_button.insertSeparator(1)
         self.audio_input_device_button.setItemData(1, Separator)  # prevent the separator from being selected (must have different itemData than the None device)
-        for device in cutemusic.visible(SIPApplication.engine.input_devices):
+        # AG CuteMusic's devices left out (its mixer chosen in the Devices menu's combined section; kept when chosen)
+        for device in cutemusic.separate(SIPApplication.engine.input_devices, keep=settings.audio.input_device):
             self.audio_input_device_button.addItem(device, device)
         self.audio_input_device_button.addItem(translate('preferences_window', 'None'), None)
         self.audio_input_device_button.setCurrentIndex(self.audio_input_device_button.findData(settings.audio.input_device))
@@ -898,7 +899,7 @@ class PreferencesWindow(base_class, ui_class, metaclass=QSingleton):
         self.audio_output_device_button.addItem(translate('preferences_window', 'System Default'), 'system_default')
         self.audio_output_device_button.insertSeparator(1)
         self.audio_output_device_button.setItemData(1, Separator)  # prevent the separator from being selected (must have different itemData than the None device)
-        for device in cutemusic.visible(SIPApplication.engine.output_devices):
+        for device in cutemusic.separate(SIPApplication.engine.output_devices, keep=settings.audio.output_device):
             self.audio_output_device_button.addItem(device, device)
         self.audio_output_device_button.addItem(translate('preferences_window', 'None'), None)
         self.audio_output_device_button.setCurrentIndex(self.audio_output_device_button.findData(settings.audio.output_device))
@@ -907,7 +908,7 @@ class PreferencesWindow(base_class, ui_class, metaclass=QSingleton):
         self.audio_alert_device_button.addItem(translate('preferences_window', 'System Default'), 'system_default')
         self.audio_alert_device_button.insertSeparator(1)
         self.audio_alert_device_button.setItemData(1, Separator)  # prevent the separator from being selected (must have different itemData than the None device)
-        for device in cutemusic.visible(SIPApplication.engine.output_devices):
+        for device in cutemusic.separate(SIPApplication.engine.output_devices):      # alerts never on AG CuteMusic's
             self.audio_alert_device_button.addItem(device, device)
         self.audio_alert_device_button.addItem(translate('preferences_window', 'None'), None)
         self.audio_alert_device_button.setCurrentIndex(self.audio_alert_device_button.findData(settings.audio.alert_device))
@@ -2334,6 +2335,8 @@ class PreferencesWindow(base_class, ui_class, metaclass=QSingleton):
                 self.audio_input_device_button.setCurrentIndex(self.audio_input_device_button.findData(settings.audio.input_device))
             if 'audio.output_device' in notification.data.modified:
                 self.audio_output_device_button.setCurrentIndex(self.audio_output_device_button.findData(settings.audio.output_device))
+            if 'audio.enable_stereo' in notification.data.modified:     # also set from the main window's mixer notice
+                self.enable_stereo_button.setChecked(settings.audio.enable_stereo and hasattr(settings.audio, 'stereo'))
             if 'answering_machine.enabled' in notification.data.modified:
                 self.enable_answering_machine_button.setChecked(settings.answering_machine.enabled)
             if 'chat.auto_accept' in notification.data.modified:

@@ -72,6 +72,32 @@ def _icon_screen(painter):
     painter.drawLine(QPointF(8, 16.8), QPointF(16, 16.8))
 
 
+def _icon_mixer(painter):
+    """The Mixer button's icon: a stereo LED VU meter, two columns of LEDs lit green, yellow, red from the bottom (the
+    left one higher), the unlit ones dim -- AG CuteMusic's mixer at a glance. Its colours its own, not the bar's tint."""
+    rows, lit = 7, (6, 4)
+    led_w, gap_x, led_h, gap_y = 6.0, 2.0, 2.0, 0.6
+    x0 = (24 - (2 * led_w + gap_x)) / 2
+    y0 = (18 - (rows * led_h + (rows - 1) * gap_y)) / 2
+    painter.save()
+    painter.setPen(Qt.PenStyle.NoPen)
+    for column, on in enumerate(lit):
+        for row in range(rows):
+            if row >= on:
+                color = QColor(255, 255, 255, 56)
+            elif row == rows - 1:
+                color = QColor(255, 69, 56)         # red
+            elif row >= rows - 3:
+                color = QColor(255, 204, 51)        # yellow
+            else:
+                color = QColor(77, 230, 102)        # green
+            painter.setBrush(color)
+            y = y0 + (rows - 1 - row) * (led_h + gap_y)     # from the bottom up
+            painter.drawRoundedRect(QRectF(x0 + column * (led_w + gap_x), y, led_w, led_h), 0.6, 0.6)
+    painter.restore()
+
+
+ICONS.setdefault('mixer', _icon_mixer)
 ICONS.setdefault('screen', _icon_screen)
 ICONS.setdefault('hand', _icon_hand)
 ICONS.setdefault('more', _icon_more)
@@ -1223,14 +1249,21 @@ class _CameraObserver(object):
         import weakref
         self.window = weakref.ref(window)
         NotificationCenter().add_observer(self, name='VideoDeviceDidChangeCamera')
+        NotificationCenter().add_observer(self, name='CFGSettingsObjectDidChange')      # the input: the Mixer button
 
     def close(self):
         NotificationCenter().discard_observer(self, name='VideoDeviceDidChangeCamera')
+        NotificationCenter().discard_observer(self, name='CFGSettingsObjectDidChange')
 
     def handle_notification(self, notification):
         window = self.window()
-        if window is not None:
-            call_in_gui_thread(window._camera_device_changed)
+        if window is None:
+            return
+        if notification.name == 'CFGSettingsObjectDidChange':
+            if 'audio.input_device' in getattr(notification.data, 'modified', {}):
+                call_in_gui_thread(window._update_mixer_button)
+            return
+        call_in_gui_thread(window._camera_device_changed)
 
 
 def _follow_me_running():
@@ -1386,6 +1419,11 @@ class VideoroomWindow(QWidget):
         self.chat_button = self.call_bar.add_segment('chat', 'Chat')
         self.chat_button.setToolTip('The room\'s chat, in the MSRP window')
         self.chat_button.clicked.connect(self._SH_ChatButtonClicked)
+        # AG CuteMusic's mixer, shown while AG Podcast Mixer is the input (_update_mixer_button)
+        self.mixer_button = self.call_bar.add_segment('mixer', 'Mixer')
+        self.mixer_button.setToolTip('AG Podcast Mixer is the input: open AG CuteMusic\'s mixer')
+        self.mixer_button.clicked.connect(self._SH_MixerButtonClicked)
+        self.mixer_button.hide()
         self.stop_screen_button = self.call_bar.add_segment('screen', 'Stop sharing', destructive=True)
         self.stop_screen_button.setToolTip('Stop sharing the screen: the camera comes back')
         self.stop_screen_button.clicked.connect(self._stop_screen)
@@ -1437,6 +1475,7 @@ class VideoroomWindow(QWidget):
         session.mutedByOther.connect(lambda who: self.flash(f'Muted by {who}'))
         session.inviteStatus.connect(self._SH_InviteStatus)
         self._camera_observer = _CameraObserver(self)
+        self._update_mixer_button()
         self.setAcceptDrops(True)       # contacts dropped from the contact list are invited
         for participant in session.participants.values():
             self._SH_ParticipantJoined(participant)
@@ -1931,6 +1970,23 @@ class VideoroomWindow(QWidget):
     def _stop_screen(self):
         from blink.screen_share import ScreenShareManager
         ScreenShareManager().stop_sharing()
+
+    def _update_mixer_button(self):
+        """The Mixer button: there while AG Podcast Mixer is the input."""
+        if self._closing:
+            return
+        try:
+            from blink import cutemusic
+            shown = bool(cutemusic.selected())
+        except Exception:
+            shown = False
+        if self.mixer_button.isHidden() == shown:
+            self.mixer_button.setVisible(shown)
+            self.call_bar.tile()
+
+    def _SH_MixerButtonClicked(self):
+        from blink import cutemusic
+        cutemusic.open_mixer()
 
     def _camera_device_changed(self):
         if self._closing:

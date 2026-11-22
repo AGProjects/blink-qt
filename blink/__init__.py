@@ -555,6 +555,7 @@ class Blink(QApplication, metaclass=QSingleton):
                 if self.main_window.__closed__ and self.chat_window.__closed__:
                     # close auxiliary windows
                     self.main_window.conference_dialog.close()
+                    self.main_window.podcast_dialog.close()
                     self.main_window.filetransfer_window.close()
                     self.main_window.preferences_window.close()
         if watched is self.chat_window:

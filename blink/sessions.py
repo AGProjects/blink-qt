@@ -330,7 +330,10 @@ class SessionInfo(object):
         sip_session = session.sip_session
         if sip_session is not None:
             self.transport = sip_session.transport
-            self.local_address = session.account.contact[self.transport].host
+            try:
+                self.local_address = session.account.contact[self.transport].host
+            except KeyError:        # no outgoing IP address for this transport (no route, the network down): the SDK fails the session itself
+                self.local_address = None
             self.remote_address = sip_session.peer_address  # consider reading from sip_session.route if peer_address is None (route can also be None) -Dan
             self.remote_user_agent = sip_session.remote_user_agent
         self.streams.update(session.streams, session.fake_streams)
@@ -8839,10 +8842,16 @@ class ConferenceDialog(base_class, ui_class):
     """Join Conference: a room (any name, or a full user@domain conference address; a new
     random number is in the field when the dialog opens), audio and/or chat, and, as on macOS, the people to
     invite: chosen with the Forward selector or dragged from the contact list, invited
-    (REFER to the conference) once the session to the room is connected."""
+    (REFER to the conference) once the session to the room is connected.
 
-    def __init__(self, parent=None):
+    podcast: Join Podcast, the same dialog without the invitations and the profiles: the room's audio in stereo over
+    WebRTC (never SIP), its chat over MSRP, Video the one choice, Do Not Disturb while on air (blink.podcast)."""
+
+    def __init__(self, parent=None, podcast=False):
         super(ConferenceDialog, self).__init__(parent)
+        self.podcast = podcast
+        self._key = 'podcast_dialog' if podcast else 'conference_dialog'     # its geometry kept apart: it is shorter
+        self._webrtc_room = False       # the room in the field can be joined over WebRTC (a podcast needs it)
         with Resources.directory:
             self.setupUi(self)
         from PyQt6.QtWidgets import QHBoxLayout, QListWidget, QPushButton, QVBoxLayout, QWidget
@@ -8871,16 +8880,6 @@ class ConferenceDialog(base_class, ui_class):
         self.media_layout.removeWidget(self.chat_button)
         self.media_layout.insertWidget(0, self.chat_button)
         self.media_layout.insertWidget(self.media_layout.indexOf(self.audio_button) + 1, self.video_button)
-        # Mono or Stereo, next to Audio: the room's SIP audio in stereo (Opus stereo, blink.stereo) when chosen
-        from PyQt6.QtWidgets import QComboBox as _QComboBox
-        self.channels_combo = _QComboBox(self)
-        self.channels_combo.addItem(translate('conference_dialog', 'Mono'), 'mono')
-        self.channels_combo.addItem(translate('conference_dialog', 'Stereo'), 'stereo')
-        self.channels_combo.setSizeAdjustPolicy(_QComboBox.SizeAdjustPolicy.AdjustToContents)
-        stereo = ui_settings().value('conference_dialog/stereo', False)
-        self.channels_combo.setCurrentIndex(1 if str(stereo).lower() in ('true', '1') else 0)
-        self.channels_combo.currentIndexChanged.connect(lambda index: ui_settings().setValue('conference_dialog/stereo', self.channels_combo.currentData() == 'stereo'))
-        self.media_layout.insertWidget(self.media_layout.indexOf(self.audio_button) + 1, self.channels_combo)
         self.chat_button.setChecked(True)
         self.chat_button.setEnabled(False)
         self.chat_button.setToolTip(translate('conference_dialog', 'The room\'s chat is always joined'))
@@ -8932,7 +8931,8 @@ class ConferenceDialog(base_class, ui_class):
         self.profile_delete_button = QPushButton(translate('conference_dialog', 'Delete'), self)
         self.profile_delete_button.setAutoDefault(False)
         self.profile_delete_button.clicked.connect(self._SH_ProfileDeleteClicked)
-        for position, widget in enumerate((QLabel(translate('conference_dialog', 'Profile:'), self), self.profile_combo, self.profile_save_button, self.profile_delete_button)):
+        self.profile_label = QLabel(translate('conference_dialog', 'Profile:'), self)
+        for position, widget in enumerate((self.profile_label, self.profile_combo, self.profile_save_button, self.profile_delete_button)):
             self.button_box_layout.insertWidget(position, widget)
         self.video_sources_label = QLabel(translate('conference_dialog', 'Publish:'), self)
         self.video_sources_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
@@ -9007,13 +9007,93 @@ class ConferenceDialog(base_class, ui_class):
 
         self.audio_button.clicked.connect(self._SH_MediaButtonClicked)
         self.chat_button.clicked.connect(self._SH_MediaButtonClicked)
-        self.audio_button.toggled.connect(self._update_channels_combo)
-        self.video_button.toggled.connect(self._update_channels_combo)
         self.room_button.editTextChanged.connect(self._SH_RoomButtonEditTextChanged)
         self.accepted.connect(self.join_conference)
-        geometry = ui_settings().value("conference_dialog/geometry")
+        if self.podcast:
+            self._podcast_dialog()
+        geometry = ui_settings().value(f'{self._key}/geometry')
         if geometry:
             self.restoreGeometry(geometry)
+
+    def _headset_pixmap(self, size):
+        """A headset drawn in the text colour: the headband, the two ear cups and the microphone boom (no head)."""
+        from PyQt6.QtCore import QRectF
+        ratio = self.devicePixelRatioF()
+        pixmap = QPixmap(round(size * ratio), round(size * ratio))
+        pixmap.setDevicePixelRatio(ratio)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = self.palette().color(QPalette.ColorRole.WindowText)
+        unit = size / 24.0
+        pen = QPen(color, 2 * unit)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawArc(QRectF(4 * unit, 3 * unit, 16 * unit, 16 * unit), 0, 180 * 16)        # the headband
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(2.5 * unit, 10 * unit, 5 * unit, 8 * unit), 1.5 * unit, 1.5 * unit)    # the ear cups
+        painter.drawRoundedRect(QRectF(16.5 * unit, 10 * unit, 5 * unit, 8 * unit), 1.5 * unit, 1.5 * unit)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        boom = QPainterPath()
+        boom.moveTo(5 * unit, 18 * unit)
+        boom.quadTo(5 * unit, 22 * unit, 11 * unit, 22 * unit)        # the microphone boom
+        painter.drawPath(boom)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(QRectF(11 * unit, 20.5 * unit, 3 * unit, 3 * unit))
+        painter.end()
+        return pixmap
+
+    def _podcast_dialog(self):
+        """Join Podcast: titled so, its invitations and profiles hidden, the media line "Stereo audio [ ] Enable video"
+        (the chat always goes along: not shown), Do Not Disturb and the headset note under it."""
+        from PyQt6.QtWidgets import QCheckBox, QVBoxLayout
+        self.setWindowTitle(translate('conference_dialog', 'Join Podcast'))
+        for widget in (self.invite_label, self.invite_list, self.invite_add_button, self.invite_remove_button,
+                       self.profile_label, self.profile_combo, self.profile_save_button, self.profile_delete_button,
+                       self.chat_button, self.audio_button):
+            widget.hide()
+        self.grid_layout.setRowStretch(3, 0)
+        self.stereo_label = QLabel(translate('conference_dialog', 'Stereo audio'), self)
+        self.stereo_label.setToolTip(translate('conference_dialog', 'In stereo over WebRTC (Opus 128 kbit/s, no echo cancellation: use a headset)'))
+        self.video_button.setText(translate('conference_dialog', 'Enable video'))
+        # "Media:" in bold, Stereo audio under it, Enable video on the next line
+        media_label = QLabel(translate('conference_dialog', 'Media:'), self)
+        font = media_label.font()
+        font.setBold(True)
+        media_label.setFont(font)
+        media_box = QVBoxLayout()
+        media_box.setSpacing(4)
+        self.media_layout.removeWidget(self.video_button)
+        for widget in (media_label, self.stereo_label, self.video_button):
+            media_box.addWidget(widget)
+        self.media_layout.insertLayout(0, media_box)
+        on_air = QVBoxLayout()
+        on_air.setSpacing(4)
+        self.dnd_button = QCheckBox(translate('conference_dialog', 'Do Not Disturb while on air'), self)
+        self.dnd_button.setToolTip(translate('conference_dialog', 'Incoming calls are refused from when the podcast starts until it ends'))
+        self.dnd_button.setChecked(str(ui_settings().value('podcast_dialog/do_not_disturb', True)).lower() in ('true', '1'))
+        on_air.addWidget(self.dnd_button)
+        from PyQt6.QtWidgets import QHBoxLayout
+        note_row = QHBoxLayout()
+        note_row.setSpacing(6)
+        note = QLabel(translate('conference_dialog', 'Always wear a headset: echo cancellation is not active'), self)
+        note.setWordWrap(True)
+        font = note.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * 1.15)
+        note.setFont(font)
+        headset = QLabel(self)
+        headset.setPixmap(self._headset_pixmap(note.fontMetrics().height() + 6))
+        headset.setAlignment(Qt.AlignmentFlag.AlignTop)
+        note_row.addWidget(headset)
+        note_row.addWidget(note, 1)
+        on_air.addLayout(note_row)
+        self.grid_layout.addLayout(on_air, 4, 1)
+        self.setMinimumSize(self.minimumSizeHint().expandedTo(QSize(400, 160)))
 
     @staticmethod
     def random_room():
@@ -9046,32 +9126,11 @@ class ConferenceDialog(base_class, ui_class):
         account = AccountManager().default_account
         room = self._foreign_room()
         looking_up = room is not None and self._room_targets.get(room[1], 'pending') == 'pending'
-        self.accept_button.setEnabled(media and account is not None and not looking_up and self.conference_uri(self.room_button.currentText(), account) is not None)
+        webrtc = self._webrtc_room or not self.podcast      # a podcast: only a room that has WebRTC
+        self.accept_button.setEnabled(media and webrtc and account is not None and not looking_up and self.conference_uri(self.room_button.currentText(), account) is not None)
 
     def _SH_MediaButtonClicked(self, checked):
         self._update_accept_button()
-
-    def _stereo_chosen(self):
-        """Whether the room's audio is joined in stereo: Stereo chosen, for SIP audio (not with Video, which is WebRTC)."""
-        from blink.stereo import stereo_available
-        return (self.channels_combo.currentData() == 'stereo' and stereo_available() and self.audio_button.isChecked()
-                and not (self.video_button.isChecked() and not self.video_button.isHidden()))
-
-    def _update_channels_combo(self, *args):
-        from blink.stereo import stereo_available
-        settings = SIPSimpleSettings()
-        if not hasattr(settings.audio, 'stereo'):
-            self.channels_combo.setEnabled(False)
-            self.channels_combo.setToolTip(translate('conference_dialog', 'Stereo audio is not supported by this SDK'))
-        elif not stereo_available():
-            self.channels_combo.setEnabled(False)
-            self.channels_combo.setToolTip(translate('conference_dialog', 'Stereo needs Enable Stereo Mode in the audio preferences'))
-        elif self.video_button.isChecked() and not self.video_button.isHidden():
-            self.channels_combo.setEnabled(False)
-            self.channels_combo.setToolTip(translate('conference_dialog', 'With video the audio goes over WebRTC: Mono or Stereo is for SIP audio'))
-        else:
-            self.channels_combo.setEnabled(self.audio_button.isChecked())
-            self.channels_combo.setToolTip(translate('conference_dialog', 'The room\'s audio in mono, or in stereo (Opus stereo, no echo cancellation)'))
 
     def _uncheck_network_cameras(self):
         """Another room: the network cameras are not sent there unless chosen again."""
@@ -9155,11 +9214,12 @@ class ConferenceDialog(base_class, ui_class):
         super(ConferenceDialog, self).keyPressEvent(event)
 
     def closeEvent(self, event):
-        ui_settings().setValue("conference_dialog/geometry", self.saveGeometry())
+        ui_settings().setValue(f'{self._key}/geometry', self.saveGeometry())
         super(ConferenceDialog, self).closeEvent(event)
 
     def show(self):
-        geometry = ui_settings().value("conference_dialog/geometry")
+        self._sources_shown = None      # Join Podcast: its height set again for Video unchecked
+        geometry = ui_settings().value(f'{self._key}/geometry')
         if geometry:
             self.restoreGeometry(geometry)
         self.resize(self.size().expandedTo(self.minimumSize()))      # a geometry saved when the dialog was smaller
@@ -9185,15 +9245,22 @@ class ConferenceDialog(base_class, ui_class):
         self._fill_profiles()       # no profile chosen: the last room, as it was joined
         self._load_video_sources()
         self._update_media_labels()
-        self._update_channels_combo()
         self._update_accept_button()
         self.raise_()
         super(ConferenceDialog, self).show()
         # the room is not focused (typing would replace the random one): Join takes the focus
-        (self.accept_button if self.accept_button.isEnabled() else self.invite_list).setFocus()
+        (self.accept_button if self.accept_button.isEnabled() else self.room_button if self.podcast else self.invite_list).setFocus()
 
     def _update_media_labels(self):
+        self._webrtc_room = False
         self._update_media_text()
+        if self.podcast and not self._webrtc_room:
+            room = self._foreign_room()
+            if room is None or self._room_targets.get(room[1], 'pending') != 'pending':
+                account = AccountManager().default_account
+                uri = self.conference_uri(self.room_button.currentText(), account) if account is not None else None
+                text = self.requirements_label.text()
+                self.requirements_label.setText((text + '<br>' if text else '') + translate('conference_dialog', '%s has no WebRTC room: a podcast cannot be joined there') % (uri or translate('conference_dialog', 'The room')))
         self._update_video_sources()
 
     def _update_media_text(self):
@@ -9240,9 +9307,12 @@ class ConferenceDialog(base_class, ui_class):
             else:
                 self.requirements_label.setText(provided + '<br>' + translate('conference_dialog', 'Video conferences need software that is not installed. Install it with:<br><b>sudo apt install %s</b><br>then restart Blink.') % packages)
         else:
+            self._webrtc_room = True
             self.video_button.show()
             self.audio_button.setToolTip(translate('conference_dialog', 'Audio alone: over SIP. With video and Audio unchecked, the microphone starts muted'))
             self.video_button.setToolTip(translate('conference_dialog', 'Audio and video in the video conference window (WebRTC), the chat over MSRP'))
+            if self.podcast:
+                self.video_button.setToolTip(translate('conference_dialog', 'The camera on when joining; without it the camera starts off, to be turned on in the room'))
             self.requirements_label.setText(provided)
 
     # Profiles
@@ -9286,8 +9356,6 @@ class ConferenceDialog(base_class, ui_class):
                 self._applying_profile = False
         self.audio_button.setChecked(bool(profile.get('audio', True)))
         self.video_button.setChecked(bool(profile.get('video', True)))
-        if profile.get('stereo') is not None:
-            self.channels_combo.setCurrentIndex(1 if profile['stereo'] else 0)
         self.invite_list.clear()
         self._add_invitees([(key, name) for key, name in profile.get('invitees') or [] if key])
         if profile.get('sources') is not None:
@@ -9306,7 +9374,6 @@ class ConferenceDialog(base_class, ui_class):
         invitees = [[item.data(Qt.ItemDataRole.UserRole), item.data(NameRole) or ''] for item in (self.invite_list.item(number) for number in range(self.invite_list.count()))]
         sources = self._checked_video_source_keys()
         return dict(name=name, room=self.room_button.currentText().strip(), audio=self.audio_button.isChecked(), video=self.video_button.isChecked(),
-                    stereo=self.channels_combo.currentData() == 'stereo',
                     invitees=invitees, sources=sources, follow_me=self.follow_me_combo.currentData())
 
     def _SH_ProfileSaveClicked(self):
@@ -9534,6 +9601,14 @@ class ConferenceDialog(base_class, ui_class):
         self.video_sources_label.setVisible(visible)
         self.video_sources_widget.setVisible(visible)
         self.grid_layout.setRowStretch(2, 2 if visible else 0)     # without video, the people to invite take the height (an empty row with a stretch would keep it)
+        if self.podcast and visible != getattr(self, '_sources_shown', None):
+            # Join Podcast is short: the window grows for the videos to publish, and back when Video is unchecked
+            self._sources_shown = visible
+            self.video_sources.setMinimumHeight(120)
+            self.grid_layout.activate()
+            self.setMinimumSize(self.minimumSizeHint().expandedTo(QSize(400, 160)))
+            height = max(self.height(), self.sizeHint().height()) if visible else self.minimumSize().height()
+            self.resize(max(self.width(), self.minimumWidth()), height)
         if visible:
             self._update_gateway_features()
 
@@ -9672,7 +9747,7 @@ class ConferenceDialog(base_class, ui_class):
         return camera, screen, extras
 
     def join_conference(self):
-        ui_settings().setValue("conference_dialog/geometry", self.saveGeometry())
+        ui_settings().setValue(f'{self._key}/geometry', self.saveGeometry())
         account = AccountManager().default_account
         current_text = self.room_button.currentText().strip()
         conference_uri = self.conference_uri(current_text, account) if account is not None else None
@@ -9680,12 +9755,11 @@ class ConferenceDialog(base_class, ui_class):
             return
         # what is chosen first: moving the room to the top of the list changes the field's text for a
         # moment, and a changed room unchecks the network cameras
-        invitees = self._invitees()
-        audio, video = self.audio_button.isChecked(), self.video_button.isChecked() and not self.video_button.isHidden()
-        self._join_stereo = self._stereo_chosen()
-        if audio and self.channels_combo.currentData() == 'stereo' and not self._join_stereo:
-            ActivityLog().info(f'[conference] Stereo chosen for {conference_uri}, joined in mono: {self.channels_combo.toolTip() or "not available"}')
-        sources = self._chosen_video_sources() if video else None
+        invitees = [] if self.podcast else self._invitees()
+        audio, video = self.audio_button.isChecked() or self.podcast, self.video_button.isChecked() and not self.video_button.isHidden()
+        sources = self._chosen_video_sources() if video else ((None, None, []) if self.podcast else None)     # a podcast without Video: the camera off
+        if self.podcast:
+            ui_settings().setValue('podcast_dialog/do_not_disturb', self.dnd_button.isChecked())
         if video:
             self._save_checked_video_sources()
         self._applying_profile = True       # the same room: nothing to uncheck
@@ -9710,8 +9784,16 @@ class ConferenceDialog(base_class, ui_class):
             # a room of another domain: where is its SylkServer (its configuration, looked up if not known yet)
             resolve_room(user, host, account, lambda target: self._join_room(account, conference_uri, target, audio, video, invitees, sources))
 
-    def _join_room(self, account, conference_uri, target, audio, video, invitees, sources=None):
-        """sources: (our camera or None for the camera off, the screen to share or None, [(source, label)] our other videos), chosen with Video."""
+    def rejoin(self, podcast):
+        """A podcast (blink.podcast.Podcast) again, as it was joined from this dialog."""
+        account = podcast.account if getattr(podcast.account, 'enabled', False) else AccountManager().default_account
+        if account is None:
+            return
+        self._join_room(account, podcast.conference_uri, podcast.target, True, podcast.video, [], podcast.sources, do_not_disturb=podcast.do_not_disturb)
+
+    def _join_room(self, account, conference_uri, target, audio, video, invitees, sources=None, do_not_disturb=None):
+        """sources: (our camera or None for the camera off, the screen to share or None, [(source, label)] our other videos), chosen with Video.
+        A podcast (Join Podcast): WebRTC whatever the media, stereo; do_not_disturb: the dialog's when None."""
         from blink.contacts import URIUtils
         from blink.webrtc import conference_video_available, join_video_conference, media_available, raise_videoroom_window
         session_manager = SessionManager()
@@ -9725,7 +9807,12 @@ class ConferenceDialog(base_class, ui_class):
             sip_uri, video_uri, can_video = conference_uri, conference_uri, conference_video_available(account)
         contact, contact_uri = URIUtils.find_contact(sip_uri, display_name='Conference')
         video_room = None
-        if video and can_video:
+        if self.podcast and not can_video:
+            ActivityLog().warning(f'[conference] Join Podcast: {video_uri} has no WebRTC room')
+            QMessageBox.warning(self.parentWidget(), translate('conference_dialog', 'Join Podcast'),
+                                translate('conference_dialog', '%s has no WebRTC room: a podcast cannot be joined there') % video_uri)
+            return
+        if (video or self.podcast) and can_video:
             # video: audio and video in the room over WebRTC, the MSRP switch with chat only (with audio
             # there too, the room would hear us twice and we would hear it twice); audio alone goes the
             # SIP way, to the room's bridge, as it always did
@@ -9739,8 +9826,25 @@ class ConferenceDialog(base_class, ui_class):
                 ActivityLog().info(f'[conference] Sharing {screen} once joined')
             if extras:
                 ActivityLog().info(f'[conference] Publishing also {", ".join(label for source, label in extras)}')
+            if self.podcast:
+                ActivityLog().info(f'[conference] Join podcast {video_uri}: stereo audio' + (' and video' if video else ' (the camera off)') + ' over WebRTC')
+                from blink.podcast import select_mixer
+                select_mixer()      # only once joining: the dialog alone (or Cancel) changes no device
             # without audio: the microphone starts muted; without a camera checked: the camera starts off (until the screen is shared); removes SIP audio to the room
-            video_room = join_video_conference(account, video_uri, audio=audio, video=bool(camera), target=target, extra_sources=extras, screen=screen)
+            # a podcast without Video: no video window, the room in the audio call drawer (its window from there)
+            show_window = not (self.podcast and not video)
+            video_room = join_video_conference(account, video_uri, audio=audio, video=bool(camera), target=target, extra_sources=extras, screen=screen,
+                                               stereo=self.podcast, show=show_window)
+            if self.podcast:
+                if video_room is None:
+                    QMessageBox.warning(self.parentWidget(), translate('conference_dialog', 'Join Podcast'),
+                                        translate('conference_dialog', 'The podcast room %s cannot be joined over WebRTC') % video_uri)
+                    return
+                from blink.podcast import Podcast, remember, started
+                if do_not_disturb is None:
+                    do_not_disturb = self.dnd_button.isChecked()
+                remember(Podcast(account, conference_uri, target, video, sources, do_not_disturb))
+                started(video_room, account, do_not_disturb)
             if video_room is not None:
                 if self.follow_me_combo.currentData() != 'off':     # Follow me: started by the window once the cameras are there
                     ActivityLog().info(f'[conference] Follow me ({self.follow_me_combo.currentData()}) with the cameras that have PTZ')
@@ -9753,17 +9857,6 @@ class ConferenceDialog(base_class, ui_class):
                 streams.append(StreamDescription('audio'))
             if self.chat_button.isChecked():
                 streams.append(StreamDescription('chat'))
-            if audio and getattr(self, '_join_stereo', False):
-                # stereo: the SDK switched to stereo first (blink.stereo), the session made once the stereo mixer is there
-                ActivityLog().info(f'[conference] Join {sip_uri} with stereo audio' + (f', inviting {", ".join(invitees)}' if invitees else ''))
-                from blink.stereo import StereoCalls
-                inviters = self._inviters
-
-                def joined(session):
-                    if invitees and session is not None:
-                        inviters.add(ConferenceInviter(session, account, invitees, inviters))
-                StereoCalls().start(contact, contact_uri, account=account, streams=streams, on_session=joined)
-                return
             ActivityLog().info(f'[conference] Join {sip_uri}' + (f', inviting {", ".join(invitees)}' if invitees else ''))
         session = session_manager.create_session(contact, contact_uri, streams, account=account) if streams else None
         if session is not None and video_room is not None:
@@ -9777,7 +9870,7 @@ class ConferenceDialog(base_class, ui_class):
             # (invite-status). A REFER over the MSRP chat would only bring them to the chat and audio of the room.
             video_room.invite(invitees)
             invitees = []
-        if video_room is not None and session is not None:
+        if video_room is not None and session is not None and not (self.podcast and not video):
             # the MSRP window comes up with the chat: the room's window goes back in front of it
             QTimer.singleShot(800, lambda: raise_videoroom_window(video_room))
         if invitees and session is not None:
@@ -10021,12 +10114,13 @@ class SessionManager(object, metaclass=Singleton):
             reinitialize = False
 
         session.init_outgoing(account, contact, contact_uri, streams, sibling=sibling, reinitialize=reinitialize, remote_instance_id=remote_instance_id)
-        self.last_dialed_uri = session.uri
-        self.last_dialed_account = account
-        # Redial makes the same kind of call; screen sharing needs a role and messages are not a call
-        redial_types = [stream.type for stream in streams if stream.type in ('audio', 'video', 'chat')]
-        if redial_types:
-            self.last_dialed_streams = redial_types
+        # Redial: the last call with audio, with the same media (audio and video stay audio and video); messages, chat
+        # alone, file transfers and screen sharing are not calls and leave it as it was
+        types = [stream.type for stream in streams]
+        if 'audio' in types:
+            self.last_dialed_uri = session.uri
+            self.last_dialed_account = account
+            self.last_dialed_streams = [stream_type for stream_type in types if stream_type in ('audio', 'video', 'chat')]
         if connect:
             session.connect()
 
@@ -10432,6 +10526,13 @@ class SessionManager(object, metaclass=Singleton):
             ActivityLog().info(f'[call] Rejected the call from {session.remote_identity.uri}: blocked')
             session.reject(603)
             return
+
+        if audio_streams or video_streams:
+            from blink.podcast import on_air
+            if on_air(getattr(session, 'account', None)):
+                ActivityLog().info(f'[call] Rejected the call from {session.remote_identity.uri}: Do Not Disturb while on air (Join Podcast)')
+                session.reject(486, 'Do Not Disturb')
+                return
 
         contact, contact_uri = URIUtils.find_contact(session.remote_identity.uri, display_name=session.remote_identity.display_name, exact=False)
 

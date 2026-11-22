@@ -60,19 +60,19 @@ def conference_video_available(account=None):
     return available(account)
 
 
-def join_video_conference(account, room, audio=True, video=True, target=None, extra_sources=None, screen=None):
+def join_video_conference(account, room, audio=True, video=True, target=None, extra_sources=None, screen=None, stereo=False, show=True):
     """Join room (user@host) over WebRTC from account, the microphone muted without audio and the
     camera off without video (both can be turned on in the room); None when that cannot be done.
     target (a RoomTarget) is a room of another SylkServer: joined through its server. extra_sources:
     [(source, label)], more videos of ours published once joined (blink.webrtc.extravideo); screen: a screen
-    device shared once joined."""
+    device shared once joined; stereo: a podcast (Join Podcast), the room's audio in stereo, no echo cancelling."""
     if target is not None and target.remote:
         if not media_available():
             return None
     elif not conference_video_available(account):
         return None
     from blink.webrtc.videoroom import VideoroomManager
-    video_room = VideoroomManager().join(account, room, audio=audio, video=video, target=target, extra_sources=extra_sources, screen=screen)
+    video_room = VideoroomManager().join(account, room, audio=audio, video=video, target=target, extra_sources=extra_sources, screen=screen, stereo=stereo, show=show)
     if video_room is not None:
         drop_sip_audio(video_room)
     return video_room

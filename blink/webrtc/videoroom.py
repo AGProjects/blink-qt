@@ -17,8 +17,9 @@ what is played (webrtcdsp/webrtcechoprobe allow one probe per process):
     webrtcbin (feed) -> decodebin -+-> video: convert -> appsink -> the tile
                                    +-> audio: convert/resample -> audiomixer -> webrtcechoprobe -> speakers
 
-AG Podcast Mixer chosen as the input (AG CuteMusic running): the microphone is an appsrc reading the link's
-to-call ring and the speakers an appsink writing from-call (blink.webrtc.podcast_mixer).
+AG Podcast Mixer chosen as the input (its PipeWire nodes there, blink.cutemusic): the microphone is pipewiresrc on
+ag_podcast_mixer (AG CuteMusic's mix) and the speakers pipewiresink into ag_podcast_mixer_call (its BLINK strip), by
+node name, as the SIP audio reaches them through ALSA.
 
 The camera is the SDK's (SIPApplication.video_device), read through a frame
 renderer like any other view of it, so the camera chosen in Blink, the screen
@@ -187,6 +188,20 @@ def _make(factory, name=None, **properties):
     return element
 
 
+def _pipewire(factory, node, name):
+    """pipewiresrc / pipewiresink on a PipeWire node by name (AG CuteMusic's), never moved to another device when it
+    is gone."""
+    element = _make(factory, name)
+    if element.find_property('target-object') is not None:       # PipeWire 0.3.64+
+        element.set_property('target-object', node)
+    else:
+        element.set_property('path', node)
+    element.set_property('client-name', 'Blink')
+    element.set_property('stream-properties', Gst.Structure.new_from_string(
+        'props,media.role=Communication,node.dont-reconnect=true,node.dont-fallback=true'))
+    return element
+
+
 def _ice_urls(ice_servers):
     """(stun-server, [turn-server URLs]) for webrtcbin from a WebRTC iceServers list."""
     stun, turn = None, []
@@ -291,6 +306,22 @@ def rtp_answer_lines(sdp):
         codec = next((codec for codec in (_codec_description(section, pt) for pt in payloads) if codec), None)
         lines.append(f'{label} codec negotiated: {codec or "none"}, {_section_direction(section)}')
     return lines
+
+
+def _opus_stereo(sdp):
+    """The SDP with stereo=1 and sprop-stereo=1 in the fmtp of every Opus payload type: in our offer the room takes our
+    two channels, in our answers to the feeds we take theirs (a podcast: VideoroomSession.stereo)."""
+    eol = '\r\n' if '\r\n' in sdp else '\n'
+    for pt in re.findall(r'^a=rtpmap:(\d+) opus/48000', sdp, re.M | re.I):
+        fmtp = re.search(r'^a=fmtp:%s ([^\r\n]*)' % pt, sdp, re.M)
+        if fmtp is None:
+            sdp = re.sub(r'^(a=rtpmap:%s [^\r\n]*)' % pt, r'\1%sa=fmtp:%s stereo=1;sprop-stereo=1' % (eol, pt), sdp, count=1, flags=re.M)
+            continue
+        params = [param for param in fmtp.group(1).split(';')
+                  if param.strip() and param.strip().lower().split('=')[0] not in ('stereo', 'sprop-stereo')]
+        params += ['stereo=1', 'sprop-stereo=1']
+        sdp = sdp[:fmtp.start(1)] + ';'.join(params) + sdp[fmtp.end(1):]
+    return sdp
 
 
 def _media_summary(sdp):
@@ -489,7 +520,7 @@ def sip_level_db(level):
     if level <= 0:
         return None
     return (min(level, 127.0) / 127.0 - 1.0) * SIP_LEVEL_DB
-LEVEL_INTERVAL = 150 * 1000000 # ns between GStreamer level messages
+LEVEL_INTERVAL = 100 * 1000000 # ns between GStreamer level messages
 
 
 class Participant(QObject):
@@ -522,6 +553,8 @@ class Participant(QObject):
         self.speaking = False
         self._speaking_until = 0.0
         self.levels = []            # its audio's level per channel (one, or left and right), 0 to 1 of a VU meter
+        self.levels_at = 0.0        # monotonic time of the last level read (AG CuteMusic's meters: a stale one not sent)
+        self.peaks = []             # its audio's peak per channel now, 0 to 1 (no falling: AG CuteMusic's meters do their own)
         self.webrtcbin = None
         self.elements = []          # what this feed added to the pipeline
         self.mixer_pads = []
@@ -563,9 +596,12 @@ class Participant(QObject):
             self.speaking = speaking
             self.speakingChanged.emit(speaking)
 
-    def set_levels(self, levels):
-        """GUI thread: the level of each channel of its audio, 0 to 1 (vu_fraction)."""
+    def set_levels(self, levels, peaks=None):
+        """GUI thread: the level of each channel of its audio, 0 to 1 (vu_fraction): as a VU meter shows it (falling
+        slowly, the tiles), and its peak now (peaks; the room's SIP levels: the same)."""
         levels = list(levels or [])
+        self.peaks = list(peaks) if peaks is not None else levels
+        self.levels_at = monotonic()
         if levels != self.levels:
             self.levels = levels
             self.levelsChanged.emit()
@@ -588,6 +624,7 @@ class VideoroomSession(QObject):
     participantsChanged = pyqtSignal()
     durationKnown = pyqtSignal(int)             # seconds the room has existed, at join
     audioMutedChanged = pyqtSignal(bool)        # also when a moderator mutes us
+    holdChanged = pyqtSignal(bool)              # on hold locally (another call has the focus: blink.webrtc.drawer)
     speakersChanged = pyqtSignal(object, str)   # publisher ids of the room's speakers (ours is self.id), who chose them
     raisedHandsChanged = pyqtSignal(object)     # publisher ids with a raised hand (ours is self.id)
     mutedByOther = pyqtSignal(str)              # who muted everyone (our microphone muted with them)
@@ -620,6 +657,9 @@ class VideoroomSession(QObject):
         self.video_paused = False   # the feeds' video stopped at the server (our window is out of sight)
         self._muting_everyone = False   # we asked: the room's mute-audio is not for us
         self.audio_muted = not audio    # joined without audio: the microphone starts muted
+        self.on_hold = False        # another call has the focus: our microphone and the room's audio muted here, nothing signalled
+        self._playback_volume = None
+        self.stereo = False         # a podcast (Join Podcast): our audio and the feeds' in stereo, Opus at 128 kbit/s, no echo cancelling
         self.video_muted = not video    # joined without video: the camera starts off (black is sent)
         self.connection = None
         self.pipeline = None
@@ -627,7 +667,7 @@ class VideoroomSession(QObject):
         self._mixer = None
         self._volume = None
         self._camera_src = None
-        self._podcast_mixer = None      # (MixerSource, MixerSink): AG CuteMusic's mixer chosen (podcast_mixer.py)
+        self._podcast_mixer = False     # AG CuteMusic's mixer chosen: its PipeWire nodes are the microphone and speakers
         self._camera_caps = None
         self._camera_renderer = None
         self._blurring = False      # the camera comes from blink.webrtc.background_blur
@@ -733,12 +773,8 @@ class VideoroomSession(QObject):
             pipeline, self.pipeline = self.pipeline, None
             pipeline.set_state(Gst.State.NULL)
             pipeline.get_bus().set_sync_handler(None, None)
-        if getattr(self, '_podcast_mixer', None) is not None:
-            (source, sink), self._podcast_mixer = self._podcast_mixer, None
-            source.stop()
-            sink.stop()
-            self.log(f'AG Podcast Mixer: {source.underruns} underruns and {source.drops} drops from to-call, '
-                     f'{sink.dropped_frames} frames dropped writing from-call')
+        self._podcast_mixer = False
+        self._playback_volume = None
         self.publisher = None
         if self.connection is not None:
             try:
@@ -772,20 +808,21 @@ class VideoroomSession(QObject):
 
         # what is played: every feed's audio, mixed, through the echo probe
         self._mixer = _make('audiomixer', 'mixer', ignore_inactive_pads=True)
-        playback = [self._mixer, _make('audioconvert'), _make('audioresample')]
+        self._playback_volume = _make('volume', 'roomvolume', mute=self.on_hold)      # the room's audio: off while on hold
+        playback = [self._mixer, self._playback_volume, _make('audioconvert'), _make('audioresample')]
         if _has('webrtcechoprobe'):
             playback.append(_make('webrtcechoprobe', 'echoprobe'))
         from blink import cutemusic
-        self._podcast_mixer = None
-        if cutemusic.selected() and cutemusic.running():       # AG CuteMusic's mixer: the link's rings (podcast_mixer.py)
-            from blink.webrtc import podcast_mixer
-            try:
-                self._podcast_mixer = podcast_mixer.open_link(Gst, _make)
-            except (OSError, ValueError) as e:
-                self.log(f'{cutemusic.DEVICE} chosen, but its rings cannot be used ({e}): the system default devices instead', 'warning')
-        if self._podcast_mixer is not None:
-            playback += [_make('audioconvert'), _make('audioresample'), self._podcast_mixer[1].element]    # into its BLINK strip
-            self.log(f'audio through {cutemusic.DEVICE} ({cutemusic.LINK_DIR})')
+        self._podcast_mixer = False
+        if cutemusic.selected():        # AG CuteMusic's mixer: its PipeWire nodes, by name
+            if cutemusic.pipewire_nodes() and _has('pipewiresrc') and _has('pipewiresink'):
+                self._podcast_mixer = True
+            else:
+                self.log(f'{cutemusic.DEVICE} chosen, but its PipeWire nodes or GStreamer\'s pipewiresrc / pipewiresink '
+                         f'(gstreamer1.0-pipewire) are not there: the system default devices instead', 'warning')
+        if self._podcast_mixer:
+            playback += [_make('audioconvert'), _make('audioresample'), _pipewire('pipewiresink', cutemusic.CALL_NODE, 'speakers')]     # its BLINK strip
+            self.log(f'audio through {cutemusic.DEVICE} ({cutemusic.MIXER_NODE}, {cutemusic.CALL_NODE})')
         else:
             playback.append(_make('autoaudiosink', 'speakers'))
         self._add_chain(playback)
@@ -802,23 +839,30 @@ class VideoroomSession(QObject):
         # from an SSRC it was not told, and the offer is made before the microphone has produced caps
         import random
         self._audio_ssrc = random.randint(1, 0xffffffff)
-        if self._podcast_mixer is not None:        # AG CuteMusic's mixer: its karaoke
-            source = self._podcast_mixer[0].element
+        if self._podcast_mixer:        # AG CuteMusic's mixer: its mix
+            source = _pipewire('pipewiresrc', cutemusic.MIXER_NODE, 'microphone')
         else:
             source = _make('autoaudiosrc', 'microphone')
         microphone = [source, _make('audioconvert'), _make('audioresample')]
         # echo cancelling as the SIP audio's setting (Preferences, Audio): off, the input is taken as music (a karaoke
         # shared to the call, an instrument): stereo as it comes, untouched, at a music bitrate
         from sipsimple.configuration.settings import SIPSimpleSettings
-        echo_cancelling = SIPSimpleSettings().audio.echo_canceller.enabled
+        # a podcast: never (libwebrtc's processing makes the microphone mono), its two channels kept
+        echo_cancelling = SIPSimpleSettings().audio.echo_canceller.enabled and not self.stereo
+        if self.stereo:     # two channels as python3-sylkrtc makes them (its _stereo_caps): a mono input in both, equal
+            microphone.append(_make('capsfilter', caps=Gst.Caps.from_string('audio/x-raw,channels=2,channel-mask=(bitmask)0x3')))
+            self.log('stereo audio: Opus at 128 kbit/s, no echo cancelling')
         if echo_cancelling and _has('webrtcdsp') and _has('webrtcechoprobe'):
             microphone += [_make('capsfilter', caps=Gst.Caps.from_string('audio/x-raw,rate=48000,channels=1')), _make('webrtcdsp', 'dsp', probe='echoprobe', noise_suppression=False, gain_control=False)]    # echo cancelling only, as the SIP audio
-        self._volume = _make('volume', 'micvolume', mute=self.audio_muted)
+        self._volume = _make('volume', 'micvolume', mute=self.audio_muted or self.on_hold)
         microphone += [self._volume] + ([_make('level', 'level-self', interval=LEVEL_INTERVAL, post_messages=True)] if _has('level') else []) + [_make('audioconvert'), _make('audioresample'), _make('queue', max_size_time=200 * Gst.MSECOND, leaky='downstream'),
                        _make('opusenc', bitrate=64000 if echo_cancelling else 128000, audio_type='generic', complexity=10, inband_fec=True),
                        _make('rtpopuspay', pt=OPUS_PT, ssrc=self._audio_ssrc)]
         self._add_chain(microphone)
-        audio_caps = Gst.Caps.from_string(f'application/x-rtp,media=audio,encoding-name=OPUS,payload={OPUS_PT},clock-rate=48000,encoding-params=(string)2,ssrc=(uint){self._audio_ssrc}')
+        # stereo: stereo=1;sprop-stereo=1 in the RTP caps, as python3-sylkrtc's (_opus_caps): rtpopuspay and opusenc
+        # then agree on two channels and webrtcbin's own description says so; the SDP text alone left them mono
+        stereo_caps = ',stereo=(string)1,sprop-stereo=(string)1' if self.stereo else ''
+        audio_caps = Gst.Caps.from_string(f'application/x-rtp,media=audio,encoding-name=OPUS,payload={OPUS_PT},clock-rate=48000,encoding-params=(string)2{stereo_caps},ssrc=(uint){self._audio_ssrc}')
         microphone_out = microphone[-1]
         audio_pad = webrtcbin.request_pad_simple('sink_%u')
         audio_transceiver = audio_pad.get_property('transceiver')
@@ -853,8 +897,6 @@ class VideoroomSession(QObject):
         self.log(f'offering video {", ".join(name for name, pt in sorted(offered, key=lambda item: -item[1]))}')
 
         self.pipeline.set_state(Gst.State.PLAYING)
-        if self._podcast_mixer is not None:
-            self._podcast_mixer[0].start()
 
         promise = Gst.Promise.new_with_change_func(self._on_offer_created, None)
         webrtcbin.emit('create-offer', None, promise)
@@ -881,7 +923,10 @@ class VideoroomSession(QObject):
             call_in_gui_thread(self._terminate, 'cannot create the offer')
             return
         self.publisher.emit('set-local-description', offer, Gst.Promise.new())
-        call_in_gui_thread(self._send_join, offer.sdp.as_text())
+        text = offer.sdp.as_text()
+        if self.stereo:         # the room told we send stereo, and take it (our encoder sends two channels as it is)
+            text = _opus_stereo(text)
+        call_in_gui_thread(self._send_join, text)
 
     def _send_join(self, sdp):
         if self.state != 'connecting':
@@ -1250,10 +1295,24 @@ class VideoroomSession(QObject):
         self.connection.request(dict(sylkrtc='videoroom-session-update', session=participant.feed, options=dict(video=False)))
         QTimer.singleShot(300, resume)
 
+    def set_on_hold(self, on_hold):
+        """Local hold: our microphone and the room's audio off, or back (the microphone as the user left it)."""
+        on_hold = bool(on_hold)
+        if on_hold == self.on_hold:
+            return
+        self.on_hold = on_hold
+        if self._volume is not None:
+            self._volume.set_property('mute', self.audio_muted or self.on_hold)
+        if self._playback_volume is not None:
+            self._playback_volume.set_property('mute', self.on_hold)
+        self.log('on hold: microphone and room audio off' if on_hold else 'resumed from hold')
+        self.holdChanged.emit(self.on_hold)
+        NotificationCenter().post_notification('VideoroomSessionHoldDidChange', sender=self, data=NotificationData(on_hold=self.on_hold, room=self.room))
+
     def set_audio_muted(self, muted):
         self.audio_muted = bool(muted)
         if self._volume is not None:
-            self._volume.set_property('mute', self.audio_muted)
+            self._volume.set_property('mute', self.audio_muted or self.on_hold)
         self.log('microphone muted' if self.audio_muted else 'microphone unmuted')
         self.audioMutedChanged.emit(self.audio_muted)
         NotificationCenter().post_notification('VideoroomSessionAudioMutedDidChange', sender=self, data=NotificationData(muted=self.audio_muted, room=self.room))
@@ -1336,20 +1395,23 @@ class VideoroomSession(QObject):
                 except (TypeError, ValueError):
                     peaks, peak = [], -100.0
                 try:
-                    decays = list(structure.get_value('decay') or peaks)     # the peak, falling slowly: what a VU meter shows
+                    # the tiles' meters: the RMS of each reading (LEVEL_INTERVAL), as loud as it sounds, rising and falling
+                    # with it (the decay, a held peak falling 10 dB/s, was slow and near the top for speech)
+                    rms = list(structure.get_value('rms') or peaks)
                 except (TypeError, ValueError):
-                    decays = list(peaks or [])
-                levels = [vu_fraction(db) for db in decays]
-                call_in_gui_thread(self._level, message.src.get_name()[6:], peak > SPEAKING_DB, levels)
+                    rms = list(peaks or [])
+                levels = [vu_fraction(db) for db in rms]
+                peak_levels = [vu_fraction(db) for db in (peaks or [])]       # as it is now: AG CuteMusic's meters do their own falling
+                call_in_gui_thread(self._level, message.src.get_name()[6:], peak > SPEAKING_DB, levels, peak_levels)
         elif message.type == Gst.MessageType.WARNING:
             warning, debug = message.parse_warning()
             call_in_gui_thread(self.log, f'GStreamer warning in {message.src.get_name() if message.src else "?"}: {warning.message}', 'debug')
         return Gst.BusSyncReply.DROP
 
-    def _level(self, feed, loud, levels=None):
+    def _level(self, feed, loud, levels=None, peak_levels=None):
         if feed == 'self':
-            loud = loud and not self.audio_muted
-            levels = [0.0] * len(levels or []) if self.audio_muted else list(levels or [])
+            loud = loud and not self.audio_muted and not self.on_hold
+            levels = [0.0] * len(levels or []) if self.audio_muted or self.on_hold else list(levels or [])
             if levels != getattr(self, 'levels', None):
                 self.levels = levels
                 self.levelsChanged.emit(levels)
@@ -1365,7 +1427,7 @@ class VideoroomSession(QObject):
         if participant is not None:
             participant.set_level(loud)
             if levels is not None:
-                participant.set_levels(levels)
+                participant.set_levels(levels, peak_levels)
 
     def _EH_conference_audio_levels(self, message):
         # SIP participants: the mixer's levels, rx being what comes from them (their speech)
@@ -1619,6 +1681,8 @@ class VideoroomSession(QObject):
             text = answer.sdp.as_text()
             if participant.cvo_id is not None:
                 text = _with_cvo(text, participant.cvo_id)      # webrtcbin does not answer extensions it does not implement
+            if self.stereo:         # a feed's stereo taken as stereo
+                text = _opus_stereo(text)
             call_in_gui_thread(self._send_feed_answer, participant, text)
 
         webrtcbin.emit('set-remote-description', offer, Gst.Promise.new_with_change_func(remote_set, None))
@@ -1702,10 +1766,12 @@ class VideoroomSession(QObject):
             pad.link(chain[0].get_static_pad('sink'))
             participant.has_video = True
         elif kind.startswith('audio/'):
-            chain = [_make('queue', max_size_time=200 * Gst.MSECOND, leaky='downstream'), _make('audioconvert'), _make('audioresample'),
-                     _make('capsfilter', caps=Gst.Caps.from_string('audio/x-raw,rate=48000,channels=2'))]
+            chain = [_make('queue', max_size_time=200 * Gst.MSECOND, leaky='downstream')]
             if _has('level'):
-                chain.append(_make('level', 'level-' + participant.feed, interval=LEVEL_INTERVAL, post_messages=True))     # who speaks
+                # who speaks, and its VU meter: measured as decoded, before the mix's two channels, so a mono
+                # participant shows one column and a stereo one (sprop-stereo, a podcast) left and right
+                chain.append(_make('level', 'level-' + participant.feed, interval=LEVEL_INTERVAL, post_messages=True))
+            chain += [_make('audioconvert'), _make('audioresample'), _make('capsfilter', caps=Gst.Caps.from_string('audio/x-raw,rate=48000,channels=2'))]
             for element in chain:
                 self.pipeline.add(element)
                 participant.elements.append(element)
@@ -1777,21 +1843,29 @@ class VideoroomManager(object, metaclass=Singleton):
         room = room.replace('sip:', '', 1).lower()
         return next((session for session in self.sessions if room in (session.room.lower(), session.sip_room.lower()) and session.state != 'terminated'), None)
 
-    def join(self, account, room, audio=True, video=True, target=None, extra_sources=None, screen=None):
+    def join(self, account, room, audio=True, video=True, target=None, extra_sources=None, screen=None, stereo=False, show=True):
         """Join room from account, or bring forward the session already in it. extra_sources:
         [(source, label)] published as our extra videos once the room is joined (blink.webrtc.extravideo);
-        screen: a screen device shared once joined."""
+        screen: a screen device shared once joined; stereo: a podcast (Join Podcast), our audio and the feeds' in stereo;
+        show: its window shown (else made, not shown: the room in the audio call drawer only, its window from there)."""
         session = self.find(room)
         if session is not None:
             from blink.webrtc.videoroomwindow import VideoroomWindow
             VideoroomWindow.for_session(session).raise_and_activate()
             return session
         session = VideoroomSession(account, room, audio=audio, video=video, target=target)
+        session.stereo = bool(stereo)
         session.pending_extra_sources = list(extra_sources or [])
         session.pending_screen = screen
         self.sessions.append(session)
+        # its tile in the audio call drawer (blink.webrtc.drawer, MainWindow)
+        NotificationCenter().post_notification('VideoroomManagerDidAddSession', sender=self, data=NotificationData(session=session))
         from blink.webrtc.videoroomwindow import VideoroomWindow
-        VideoroomWindow.for_session(session).show()
+        window = VideoroomWindow.for_session(session)
+        if show:
+            window.show()
+        else:
+            session.video_paused = True     # out of sight from the start: the feeds' video stopped at the server till it is shown
         session.join()
         return session
 

@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import os
+import sys
 
 from functools import partial
 
@@ -130,17 +131,21 @@ class ProgressLine(QWidget):
 
 
 class MixerNotice(QWidget):
-    """Above the progress lines, while AG CuteMusic's mixer is the audio input: AG CuteMusic's icon (a button that
-    opens its mixer) and a notice that echo cancelling is off. Shown at once, no delay (as Blink Cocoa's
+    """Above the progress lines, while AG CuteMusic's mixer is the audio input: AG CuteMusic's icon with an Open Mixer
+    button under it (both open its mixer), and a notice that echo cancelling is off with an Enable Stereo checkbox
+    under it (Preferences, Audio: Enable Stereo Mode). Shown at once, no delay (as Blink Cocoa's
     JournalProgressStrip)."""
 
     def __init__(self, parent, font):
         super().__init__(parent)
-        from PyQt6.QtWidgets import QHBoxLayout
+        from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QPushButton
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(8)
         size = 32       # as Blink Cocoa: the icon about as tall as two lines of the notice
+        icon_column = QVBoxLayout()
+        icon_column.setContentsMargins(0, 0, 0, 0)
+        icon_column.setSpacing(2)
         self.icon = QToolButton(self)
         self.icon.setAutoRaise(True)
         self.icon.setIcon(QIcon(Resources.get('icons/ag-cute-music.png')))
@@ -148,18 +153,52 @@ class MixerNotice(QWidget):
         self.icon.setToolTip(translate('main_window', "Open AG CuteMusic's mixer"))
         self.icon.setCursor(Qt.CursorShape.PointingHandCursor)
         self.icon.clicked.connect(cutemusic.open_mixer)
-        layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        icon_column.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.open_mixer_button = QPushButton(translate('main_window', 'Open Mixer'), self)
+        self.open_mixer_button.setFont(font)
+        self.open_mixer_button.setToolTip(translate('main_window', "Open AG CuteMusic's mixer"))
+        self.open_mixer_button.clicked.connect(cutemusic.open_mixer)
+        icon_column.addWidget(self.open_mixer_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addLayout(icon_column)
+        text_column = QVBoxLayout()
+        text_column.setContentsMargins(0, 0, 0, 0)
+        text_column.setSpacing(2)
         self.label = QLabel(self)
         self.label.setFont(font)
         self.label.setWordWrap(True)
         self.label.setText(translate('main_window', 'You are now using AG CuteMusic Podcast Mixer for mixing audio. Wear headsets to make sure echo is cancelled. To change the device, go to the Devices menu.'))
         self.label.setForegroundRole(QPalette.ColorRole.Highlight)       # the accent colour, as on macOS
-        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)     # wraps to any width
-        layout.addWidget(self.label, 1)
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)     # wraps to any width
+        self.label.installEventFilter(self)     # its height follows the lines it wraps to (see eventFilter)
+        text_column.addWidget(self.label)
+        self.stereo_box = QCheckBox(translate('main_window', 'Enable Stereo'), self)
+        self.stereo_box.setFont(font)
+        self.stereo_box.setToolTip(translate('main_window', 'Stereo audio calls (Preferences, Audio: Enable Stereo Mode)'))
+        self.stereo_box.clicked.connect(self._SH_StereoBoxClicked)
+        text_column.addWidget(self.stereo_box)
+        layout.addLayout(text_column, 1)
         self.setToolTip(translate('main_window', 'Echo cancelling is off while AG CuteMusic Podcast Mixer is the audio device, for music: without headsets, the other party hears themselves'))
         self.hide()
 
+    def eventFilter(self, watched, event):
+        from PyQt6.QtCore import QEvent
+        if watched is self.label and event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.FontChange):
+            # a wrapped label in nested layouts gets the height of one line: as tall as the lines at its width
+            height = self.label.heightForWidth(self.label.width())
+            if height > 0 and height != self.label.minimumHeight():
+                self.label.setMinimumHeight(height)
+        return super().eventFilter(watched, event)
+
+    def _SH_StereoBoxClicked(self, checked):
+        settings = SIPSimpleSettings()
+        settings.audio.enable_stereo = checked
+        settings.save()
+
     def update_state(self, settings=None):
+        if settings is None:
+            settings = SIPSimpleSettings()
+        self.stereo_box.setVisible(hasattr(settings.audio, 'stereo'))     # an SDK with stereo audio
+        self.stereo_box.setChecked(bool(getattr(settings.audio, 'enable_stereo', False)))
         self.setVisible(cutemusic.selected(settings))
 
 
@@ -278,7 +317,19 @@ class MainWindow(base_class, ui_class):
         self.sessions_splitter.setObjectName('sessions_splitter')
         self.sessions_splitter.setChildrenCollapsible(False)
         self.sessions_splitter.setHandleWidth(5)
-        self.sessions_splitter.addWidget(self.session_list)
+        # the WebRTC rooms' tiles (blink.webrtc.drawer) above the SIP calls, in the same pane
+        self.calls_widget = QWidget(self.sessions_splitter)
+        calls_layout = QVBoxLayout(self.calls_widget)
+        calls_layout.setContentsMargins(0, 0, 0, 0)
+        calls_layout.setSpacing(0)
+        self.room_audio_panel = QWidget(self.calls_widget)
+        room_layout = QVBoxLayout(self.room_audio_panel)
+        room_layout.setContentsMargins(0, 0, 0, 0)
+        room_layout.setSpacing(0)
+        self.room_audio_panel.hide()
+        calls_layout.addWidget(self.room_audio_panel)
+        calls_layout.addWidget(self.session_list, 1)
+        self.sessions_splitter.addWidget(self.calls_widget)
         # the participants, with a button above them to the conference's chat (joined with audio and
         # chat, the chat window does not come up by itself)
         self.audio_participants_panel = QWidget(self.sessions_splitter)
@@ -323,6 +374,7 @@ class MainWindow(base_class, ui_class):
         # Windows, dialogs and panels
         self.about_panel = AboutPanel(self)
         self.conference_dialog = ConferenceDialog(self)
+        self.podcast_dialog = ConferenceDialog(self, podcast=True)
         self.contact_editor_dialog = ContactEditorDialog(self)
         self.filetransfer_window = FileTransferWindow()
         self.preferences_window = PreferencesWindow(self.account_model, None)
@@ -407,12 +459,20 @@ class MainWindow(base_class, ui_class):
         # Call menu actions
         self.redial_action.triggered.connect(self._AH_RedialActionTriggered)
         self.join_conference_action.triggered.connect(self.conference_dialog.show)
+        # Join Podcast..., right under Join Conference...: the room's audio in stereo over WebRTC (blink.podcast)
+        self.join_podcast_action = QAction(translate('main_window', 'Join &Podcast...'), self)
+        self.join_podcast_action.triggered.connect(self.podcast_dialog.show)
+        actions = self.call_menu.actions()
+        position = actions.index(self.join_conference_action) + 1
+        self.call_menu.insertAction(actions[position] if position < len(actions) else None, self.join_podcast_action)
+        self.call_menu.aboutToShow.connect(self._update_join_podcast_action)
         # Call me, maybe? (as Sylk Mobile): shown when an account's domain runs SylkServer
         self.call_me_action = QAction(translate('main_window', 'Call me, maybe?...'), self)
         self.call_me_action.triggered.connect(self._AH_CallMeMaybeActionTriggered)
         self.call_menu.insertAction(self.call_menu.actions()[0] if self.call_menu.actions() else None, self.call_me_action)    # first in the menu
         self.call_menu.aboutToShow.connect(self._update_call_me_action)
         NotificationCenter().add_observer(self, name='SylkServerConfigurationDidChange')
+        NotificationCenter().add_observer(self, name='VideoroomManagerDidAddSession')     # a room's tile in the audio call drawer
         self._update_call_me_action()
         self._update_video_conference_action()
         self.history_menu.aboutToShow.connect(self._SH_HistoryMenuAboutToShow)
@@ -823,7 +883,8 @@ class MainWindow(base_class, ui_class):
 
         self.output_device_menu.addSeparator()
 
-        for device in cutemusic.visible(SIPApplication.engine.output_devices):
+        # AG CuteMusic's devices left out: its mixer is chosen once, in the combined section (kept here while chosen)
+        for device in cutemusic.separate(SIPApplication.engine.output_devices, keep=settings.audio.output_device):
             action = action_map[device] = self.output_device_menu.addAction(device)
             action.setData(device)
             action.setCheckable(True)
@@ -846,7 +907,7 @@ class MainWindow(base_class, ui_class):
 
         self.input_device_menu.addSeparator()
 
-        for device in cutemusic.visible(SIPApplication.engine.input_devices):
+        for device in cutemusic.separate(SIPApplication.engine.input_devices, keep=settings.audio.input_device):
             action = action_map[device] = self.input_device_menu.addAction(device)
             action.setData(device)
             action.setCheckable(True)
@@ -869,7 +930,7 @@ class MainWindow(base_class, ui_class):
 
         self.alert_device_menu.addSeparator()
 
-        for device in cutemusic.visible(SIPApplication.engine.output_devices):
+        for device in cutemusic.separate(SIPApplication.engine.output_devices):      # alerts never on AG CuteMusic's
             action = action_map[device] = self.alert_device_menu.addAction(device)
             action.setData(device)
             action.setCheckable(True)
@@ -897,7 +958,7 @@ class MainWindow(base_class, ui_class):
         self.combined_device_actions = []
         outputs = cutemusic.visible(SIPApplication.engine.output_devices)      # AG CuteMusic's mixer only while it runs
         inputs = set(cutemusic.visible(SIPApplication.engine.input_devices))
-        devices = [device for device in outputs if device in inputs and device != cutemusic.DEVICE and
+        devices = [device for device in outputs if device in inputs and not cutemusic.podcast_device(device) and
                    device.split(':', 1)[0].strip().lower() not in self.combined_device_exclusions]
         first = self.devices_menu.actions()[0] if self.devices_menu.actions() else None
         # AG CuteMusic's mixer, always first: chosen as any other while it runs, grayed out otherwise (how to get it)
@@ -1065,6 +1126,24 @@ class MainWindow(base_class, ui_class):
         except Exception as e:
             self.call_me_action.setVisible(False)
             ActivityLog().warning(f'[ui] Cannot tell whether the account can be called from the web: {e!r}')
+
+    def _update_join_podcast_action(self, *args):
+        """Join Podcast... for a SIP account whose domain runs SylkServer, when WebRTC media can be done here. Whether
+        the room has WebRTC is the dialog's to find out (a room of another domain is looked up there)."""
+        from blink.webrtc import ws_server
+        account = self._selected_account()
+        if account is None or account is BonjourAccount():
+            reason = 'no SIP account'
+        elif ws_server(account) is None:
+            reason = 'no SylkServer for the account'
+        else:
+            from blink.webrtc.videoroom import media_missing
+            missing = media_missing()
+            reason = ', '.join(what for what, package in missing) if missing else None
+        self.join_podcast_action.setVisible(reason is None)
+        if reason != getattr(self, '_podcast_hidden_logged', ''):
+            self._podcast_hidden_logged = reason
+            ActivityLog().info('[ui] Join Podcast is ' + ('in the Call menu' if reason is None else f'hidden: {reason}'))
 
     def _update_video_conference_action(self, *args):
         """Join Conference joins with video (WebRTC, blink.webrtc) when the selected account's domain runs SylkServer: say so in the Activity log."""
@@ -1817,6 +1896,9 @@ class MainWindow(base_class, ui_class):
     def _SH_HangupAllButtonClicked(self):
         for session in self.session_model.sessions:
             session.end()
+        drawer = sys.modules.get('blink.webrtc.drawer')
+        if drawer is not None and drawer.RoomAudio._instance is not None:
+            drawer.RoomAudio.instance().leave_all()
 
     def _SH_IdentityChanged(self, index):
         account_manager = AccountManager()
@@ -2007,6 +2089,10 @@ class MainWindow(base_class, ui_class):
     def _SH_SessionListSelectionChanged(self, selected, deselected):
         self._update_audio_participants()
         selected_indexes = selected.indexes()
+        if selected_indexes:        # a SIP call took the focus: the WebRTC rooms on hold
+            drawer = sys.modules.get('blink.webrtc.drawer')
+            if drawer is not None:
+                drawer.RoomAudio.instance(self).hold_all()
         active_session = selected_indexes[0].data(Qt.ItemDataRole.UserRole) if selected_indexes else Null
         if active_session.client_conference:
             self.conference_button.setEnabled(True)
@@ -2025,7 +2111,27 @@ class MainWindow(base_class, ui_class):
             self.switch_view_button.view = SwitchViewButton.SessionView
 
     def _SH_AudioSessionModelRemovedSession(self, session_item):
-        if self.session_model.rowCount() == 0:
+        if self.session_model.rowCount() == 0 and not self._room_tiles():
+            self.switch_view_button.view = SwitchViewButton.ContactView
+
+    @staticmethod
+    def _room_tiles():
+        """The WebRTC rooms' tiles in the audio call drawer (blink.webrtc.drawer, loaded once a room was joined)."""
+        drawer = sys.modules.get('blink.webrtc.drawer')
+        return list(drawer.RoomAudio.instance().tiles) if drawer is not None and drawer.RoomAudio._instance is not None else []
+
+    def _NH_VideoroomManagerDidAddSession(self, notification):
+        from blink.webrtc.drawer import RoomAudio
+        RoomAudio.instance(self).add(notification.data.session)
+
+    def rooms_changed(self, joined):
+        """A room's tile added (joined) or removed: the drawer shown with it, the view button as for the calls."""
+        calls = bool(self.session_model.sessions) or bool(self._room_tiles())
+        self.switch_view_button.setVisible(calls)
+        self.hangup_all_button.setEnabled(bool(self.session_model.active_sessions) or bool(self._room_tiles()))
+        if joined:
+            self.switch_view_button.view = SwitchViewButton.SessionView
+        elif not calls:
             self.switch_view_button.view = SwitchViewButton.ContactView
 
     @property
@@ -2143,9 +2249,9 @@ class MainWindow(base_class, ui_class):
     def _SH_AudioSessionModelChangedStructure(self):
         active_sessions = self.session_model.active_sessions
         self.switch_view_button.active_calls = len(active_sessions)     # the red "Return to the call" button, no banner
-        self.switch_view_button.setVisible(bool(self.session_model.sessions))
+        self.switch_view_button.setVisible(bool(self.session_model.sessions) or bool(self._room_tiles()))
         self.call_info_action.setVisible(bool(self.session_model.sessions))     # only while there are calls
-        self.hangup_all_button.setEnabled(any(active_sessions))
+        self.hangup_all_button.setEnabled(any(active_sessions) or bool(self._room_tiles()))
         selected_indexes = self.session_list.selectionModel().selectedIndexes()
         active_session = selected_indexes[0].data(Qt.ItemDataRole.UserRole) if selected_indexes else Null
         if active_session.client_conference:
@@ -2163,6 +2269,29 @@ class MainWindow(base_class, ui_class):
             state, note = self.saved_account_state
             self.saved_account_state = None
             self.account_state.setState(state, note)
+
+    def set_on_air(self, on_air):
+        """Join Podcast's Do Not Disturb (blink.podcast): Busy, "Do Not Disturb: on air", from when the podcast starts until
+        it ends (incoming calls are refused meanwhile), then the state as it was. A call meanwhile shows "On the phone"
+        over it and comes back to it; a state chosen by hand meanwhile is kept."""
+        note = translate('main_window', 'Do Not Disturb: on air')
+        if on_air:
+            if self.account_state.state is AccountState.Invisible or self.account_state.note == note:
+                return
+            current = self.saved_account_state or (self.account_state.state, self.activity_note.text())
+            self.saved_on_air_state = current
+            if self.saved_account_state is not None:        # a call is on: it comes back to on air when it ends
+                self.saved_account_state = AccountState.Busy.Internal, note
+            else:
+                self.account_state.setState(AccountState.Busy.Internal, note=note)
+            return
+        saved, self.saved_on_air_state = getattr(self, 'saved_on_air_state', None), None
+        if saved is None:
+            return
+        if self.saved_account_state is not None and self.saved_account_state[1] == note:
+            self.saved_account_state = saved        # a call is on: after it, the state from before the podcast
+        elif self.account_state.note == note:
+            self.account_state.setState(*saved)
 
     def _SH_AutoAnswerButtonClicked(self, answer):
         settings = SIPSimpleSettings()
@@ -2332,17 +2461,18 @@ class MainWindow(base_class, ui_class):
     def _NH_SIPApplicationDidStart(self, notification):
         self.load_audio_devices()
         self.load_video_devices()
-        # AG CuteMusic's mixer (blink/cutemusic.py): listed while it runs; gone, a mixer chosen falls back
+        # AG CuteMusic's mixer (blink/cutemusic.py): listed while its PipeWire nodes are there
         self.cutemusic_watcher = cutemusic.Watcher(self)
         self.cutemusic_calls = cutemusic.CallPublisher(self)      # who is in the call, for AG CuteMusic's BLINK strip
         engine = SIPApplication.engine
         ActivityLog().info(f'[audio] {cutemusic.DEVICE}: '
                            f'{"an input" if cutemusic.DEVICE in engine.input_devices else "not an input"} and '
                            f'{"an output" if cutemusic.DEVICE in engine.output_devices else "not an output"} of the engine, '
-                           f'AG CuteMusic {"running" if self.cutemusic_watcher.running else "not running"} (link directory {cutemusic.LINK_DIR}); '
+                           f'AG CuteMusic\'s PipeWire nodes {"there" if self.cutemusic_watcher.running else "not there"}; '
                            f'engine inputs: {", ".join(engine.input_devices)}')
         self.cutemusic_watcher.changed.connect(self._cutemusic_changed)
         self.mixer_notice.update_state()
+        cutemusic.keep_alert_device()
         if not self.cutemusic_watcher.running and cutemusic.DEVICE in (SIPSimpleSettings().audio.input_device, SIPSimpleSettings().audio.output_device):
             self._cutemusic_changed(False)
         notification.center.add_observer(self, name='CFGSettingsObjectDidChange')
@@ -2355,8 +2485,8 @@ class MainWindow(base_class, ui_class):
         MessageManager()
 
     def _cutemusic_changed(self, running):
-        """AG CuteMusic started or quit: the engine's devices read again, no restart (the SDK's AG Podcast Mixer comes
-        and goes with it); its mixer listed or not (and, chosen, the system default instead)."""
+        """AG CuteMusic's PipeWire nodes came or went: the engine's devices read again, no restart (its ALSA PCM comes
+        and goes with them); its mixer listed or not (and, chosen, the system default instead)."""
         self.refresh_devices()
         self.output_device_menu.clear()
         self.input_device_menu.clear()
@@ -2419,7 +2549,10 @@ class MainWindow(base_class, ui_class):
                 self._check_device_action(self.input_devices_group, settings.audio.input_device, 'audio input')
                 cutemusic.apply_music_mode()        # AG CuteMusic's mixer: echo cancelling off while it is the input
                 self.mixer_notice.update_state(settings)
+            if 'audio.enable_stereo' in notification.data.modified:
+                self.mixer_notice.update_state(settings)       # its Enable Stereo checkbox, as in the preferences
             if 'audio.alert_device' in notification.data.modified:
+                cutemusic.keep_alert_device()       # never on AG CuteMusic's devices
                 self._check_device_action(self.alert_devices_group, settings.audio.alert_device, 'alert')
             if 'video.device' in notification.data.modified:
                 self._check_device_action(self.video_devices_group, settings.video.device, 'video')
