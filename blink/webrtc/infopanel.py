@@ -25,7 +25,8 @@ REFRESH = 2000      # ms
 WIDTH, HEIGHT = 420, 780
 # the audio quality graphs, as the SIP session info panel's (blink.widgets.graph): the room's history
 # (VideoroomSession, a point every 2 s), its last value beside it, the boundary drawn over the line
-GRAPHS = (('RTT', 'rtt_history', 300.0), ('Loss \u2193', 'loss_rx_history', 3.0), ('Loss \u2191', 'loss_tx_history', 3.0))
+GRAPHS = (('RTT', 'rtt_history', 300.0), ('Loss \u2193', 'loss_rx_history', 3.0), ('Loss \u2191', 'loss_tx_history', 3.0),
+          ('Gaps', 'concealed_history', 3.0))
 GAP = 8             # px between the room's window and the panel
 
 

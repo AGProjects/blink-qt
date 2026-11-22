@@ -370,7 +370,7 @@ def _video_ssrc(sdp, media='video'):
 
 
 _STATS_FIELDS = ('packets-received', 'packets-lost', 'bytes-received', 'jitter', 'packets-sent', 'bytes-sent',
-                 'round-trip-time', 'fraction-lost')
+                 'round-trip-time', 'fraction-lost', 'ssrc')
 
 
 def _parse_stats(reply):
@@ -684,6 +684,7 @@ class VideoroomSession(QObject):
         self.rtt_history = deque(maxlen=300)
         self.loss_rx_history = deque(maxlen=300)
         self.loss_tx_history = deque(maxlen=300)
+        self.concealed_history = deque(maxlen=300)
         self._quality_counts = None
         self._quality_timer = QTimer(self)
         self._quality_timer.setInterval(QUALITY_INTERVAL)
@@ -1265,11 +1266,21 @@ class VideoroomSession(QObject):
             return
         remote = self.stats.get(('remote-inbound-rtp', 'audio'), {})
         sent = self.stats.get(('outbound-rtp', 'audio'), {})
-        counts = {'tx_sent': sent.get('packets-sent'), 'tx_lost': remote.get('packets-lost'), 'rx_received': 0, 'rx_lost': 0}
+        counts = {'tx_sent': sent.get('packets-sent'), 'tx_lost': remote.get('packets-lost'), 'rx_received': 0, 'rx_lost': 0,
+                  'played': 0, 'missing': 0}
         for participant in list(self.feeds.values()):
             inbound = (getattr(participant, 'stats', {}) or {}).get(('inbound-rtp', 'audio'), {})
             counts['rx_received'] += inbound.get('packets-received') or 0
             counts['rx_lost'] += max(0, inbound.get('packets-lost') or 0)
+            # the audio's jitter buffer (its SSRC's): packets played, and those missing when due (lost, or late)
+            jitterbuffer = (getattr(participant, 'jitterbuffers', None) or {}).get(inbound.get('ssrc'))
+            if jitterbuffer is not None:
+                try:
+                    stats = jitterbuffer.get_property('stats')
+                    counts['played'] += stats.get_value('num-pushed') or 0
+                    counts['missing'] += (stats.get_value('num-lost') or 0) + (stats.get_value('num-late') or 0)
+                except Exception:
+                    pass
         before, self._quality_counts = self._quality_counts, counts
         rtt = remote.get('round-trip-time')
         quality = {'rtt': int(round(rtt * 1000))} if rtt else {}
@@ -1285,15 +1296,20 @@ class VideoroomSession(QObject):
                 value = loss(lost, total)
                 if value is not None:
                     quality[key] = value
+            # the gaps: missing at playout over all that was due (played + missing); a feed gone makes it negative
+            missing, played = counts['missing'] - before.get('missing', 0), counts['played'] - before.get('played', 0)
+            quality['concealed'] = round(100.0 * missing / (missing + played), 1) if missing > 0 and played >= 0 else 0.0
         if quality.get('rtt'):
             self.quality = quality
         if before is not None:
             self.rtt_history.append(quality.get('rtt', 0))
             self.loss_rx_history.append(quality.get('loss_rx', 0.0))
             self.loss_tx_history.append(quality.get('loss_tx', 0.0))
-            if quality.get('loss_rx') or quality.get('loss_tx'):
+            self.concealed_history.append(quality.get('concealed', 0.0))
+            if quality.get('loss_rx') or quality.get('loss_tx') or quality.get('concealed', 0.0) >= 1.0:
                 self.log(f'audio over the last {QUALITY_INTERVAL // 1000} s: rtt {quality.get("rtt", 0)} ms, '
-                         f'loss {quality.get("loss_rx", 0.0):.1f}% received, {quality.get("loss_tx", 0.0):.1f}% sent')
+                         f'loss {quality.get("loss_rx", 0.0):.1f}% received, {quality.get("loss_tx", 0.0):.1f}% sent, '
+                         f'{quality.get("concealed", 0.0):.1f}% missing at playout (gaps)')
         self.request_stats()
 
     def request_stats(self):
@@ -1717,6 +1733,17 @@ class VideoroomSession(QObject):
             # the music came with many gaps here and few in Blink for macOS. A podcast can take the delay.
             webrtcbin.set_property('latency', PODCAST_JITTER_LATENCY)
         self._configure_ice(webrtcbin)
+        # its jitter buffers by SSRC: what was missing at playout (lost, or late) is the gaps heard, which get-stats
+        # does not tell (libwebrtc's concealedSamples, Blink for macOS)
+        participant.jitterbuffers = {}
+        rtpbin = webrtcbin.get_by_name('rtpbin') if hasattr(webrtcbin, 'get_by_name') else None
+        if rtpbin is not None:
+            def new_jitterbuffer(rtpbin, jitterbuffer, session, ssrc, participant=participant):
+                participant.jitterbuffers[ssrc] = jitterbuffer      # (a streaming thread: a dict item set, atomic)
+            try:
+                rtpbin.connect('new-jitterbuffer', new_jitterbuffer)
+            except TypeError:
+                pass
         participant.webrtcbin = webrtcbin
         participant.elements.append(webrtcbin)
         self.pipeline.add(webrtcbin)
