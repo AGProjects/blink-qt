@@ -9,7 +9,8 @@ audio call has the focus, the others are on hold.
 - A SIP call selected (clicked, a new call started or answered): the rooms are put on hold. WebRTC has no hold: our
   microphone and the room's audio are muted locally (VideoroomSession.set_on_hold), nothing is signalled to the room.
   The microphone comes back as the user left it (the mute button, the room window's mute).
-- Its buttons: the room's window, mute, hold (resume), leave (the room, its window and its chat).
+- Its buttons: Conference info, the room's window, hold (resume), leave (the room, its window and its chat). No
+  mute: hold already mutes our microphone (and the room's audio), the room window has its own mute.
 """
 
 import time
@@ -186,8 +187,9 @@ class RoomAudioTile(QObject):
         self.window_button.setIcon(QIcon(Resources.get('icons/video.png')))
         self.window_button.setToolTip(translate('sessions', 'Show the video conference window'))
         widget.button_layout.insertWidget(widget.button_layout.indexOf(widget.info_button) + 1, self.window_button)
-        widget.mute_button.show()
-        widget.mute_button.setToolTip(translate('sessions', 'Mute the microphone in the conference'))
+        # no mute button: a room has no hold of its own (WebRTC), its hold is our microphone and the room's audio muted
+        # here, so Hold alone does it for the user, as in Blink for macOS (the room window keeps its own mute)
+        widget.mute_button.hide()
         widget.hold_button.setToolTip(translate('sessions', 'Put the conference on hold'))
         widget.hangup_button.setToolTip(translate('sessions', 'Leave the conference'))
         widget.hangup_button.setEnabled(True)
@@ -284,8 +286,6 @@ class RoomAudioTile(QObject):
             view.duration = timedelta(seconds=int(time.monotonic() - self.joined_at))
             widget.duration_label.value = view.duration
         widget.duration_label.setVisible(view.media_connected)
-        widget.mute_button.setEnabled(connected)
-        widget.mute_button.setChecked(bool(session.audio_muted))
         widget.hold_button.setEnabled(connected)
         widget.hold_button.setChecked(bool(session.on_hold))
         widget.hold_button.setToolTip(translate('sessions', 'Resume the conference') if session.on_hold else translate('sessions', 'Put the conference on hold'))
