@@ -521,6 +521,7 @@ def sip_level_db(level):
     if level <= 0:
         return None
     return (min(level, 127.0) / 127.0 - 1.0) * SIP_LEVEL_DB
+PODCAST_JITTER_LATENCY = 600      # ms, the feeds' jitter buffer in a podcast (webrtcbin's default: 200)
 QUALITY_INTERVAL = 2000            # ms between audio quality measures (AG CuteMusic, Conference info graphs)
 LEVEL_INTERVAL = 100 * 1000000 # ns between GStreamer level messages
 
@@ -1710,6 +1711,11 @@ class VideoroomSession(QObject):
         # a mobile sends the camera as it is held and says how it is turned (CVO): the picture is turned here
         participant.cvo_id = _cvo_id(sdp)
         webrtcbin = _make('webrtcbin', 'feed-' + participant.feed, bundle_policy='max-bundle')
+        if self.stereo:
+            # a podcast: a deeper jitter buffer for what comes in. GStreamer's is fixed (200 ms by default, late
+            # packets dropped) where libwebrtc's grows with the delay: with the round trip swinging by 300-500 ms
+            # the music came with many gaps here and few in Blink for macOS. A podcast can take the delay.
+            webrtcbin.set_property('latency', PODCAST_JITTER_LATENCY)
         self._configure_ice(webrtcbin)
         participant.webrtcbin = webrtcbin
         participant.elements.append(webrtcbin)
