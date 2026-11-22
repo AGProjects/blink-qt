@@ -14,15 +14,18 @@ Window menu while open (blink.mainwindow).
 from time import monotonic
 
 from PyQt6.QtCore import Qt, QRect, QTimer
-from PyQt6.QtGui import QFont, QGuiApplication
-from PyQt6.QtWidgets import QFormLayout, QLabel, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PyQt6.QtGui import QColor, QFont, QGuiApplication
+from PyQt6.QtWidgets import QFormLayout, QHBoxLayout, QLabel, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
 
 __all__ = ['ConferenceInfoPanel']
 
 
 REFRESH = 2000      # ms
-WIDTH, HEIGHT = 420, 640
+WIDTH, HEIGHT = 420, 780
+# the audio quality graphs, as the SIP session info panel's (blink.widgets.graph): the room's history
+# (VideoroomSession, a point every 2 s), its last value beside it, the boundary drawn over the line
+GRAPHS = (('RTT', 'rtt_history', 300.0), ('Loss \u2193', 'loss_rx_history', 3.0), ('Loss \u2191', 'loss_tx_history', 3.0))
 GAP = 8             # px between the room's window and the panel
 
 
@@ -73,6 +76,7 @@ class ConferenceInfoPanel(QWidget):
             form.addRow(name, label)
             self.fields[name] = label
         layout.addLayout(form)
+        layout.addLayout(self._build_graphs())
 
         self.tree = QTreeWidget(self)
         self.tree.setColumnCount(2)
@@ -99,6 +103,45 @@ class ConferenceInfoPanel(QWidget):
         QTimer.singleShot(300, self._refresh)
         self.session.stateChanged.connect(self._SH_StateChanged)
         window.destroyed.connect(self.close)
+
+    def _build_graphs(self):
+        from blink.widgets.graph import Graph, GraphWidget
+        graphs = QFormLayout()
+        graphs.setHorizontalSpacing(10)
+        graphs.setVerticalSpacing(4)
+        self.graphs = {}
+        for title, history, boundary in GRAPHS:
+            row = QWidget(self)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(6)
+            value = QLabel('\u2014', row)
+            value.setMinimumWidth(56)
+            widget = GraphWidget(row)
+            widget.setObjectName('quality_graph')
+            widget.setMinimumHeight(34)
+            widget.setStyleSheet('QWidget#quality_graph { border: 1px solid #606060; border-top: 1px solid transparent; }')
+            widget.boundary = boundary
+            widget.minHeight = 10.0
+            graph = Graph([], color=QColor(0, 100, 215), over_boundary_color=QColor(255, 0, 100))
+            widget.add_graph(graph)
+            row_layout.addWidget(value)
+            row_layout.addWidget(widget, 1)
+            graphs.addRow(title, row)
+            self.graphs[history] = (graph, widget, value)
+        return graphs
+
+    def _refresh_graphs(self):
+        for history, (graph, widget, value) in self.graphs.items():
+            data = list(getattr(self.session, history, None) or [])
+            graph.data = data
+            widget.update()
+            if not data:
+                value.setText('\u2014')
+            elif history == 'rtt_history':
+                value.setText(f'{data[-1]} ms' if data[-1] else 'not reported')
+            else:
+                value.setText(f'{data[-1]:.1f}%')
 
     def place(self):
         """Beside the room's window, on the side with room for it; over its edge only when the screen has no room either side."""
@@ -160,6 +203,7 @@ class ConferenceInfoPanel(QWidget):
     # the tree
 
     def _refresh(self):
+        self._refresh_graphs()
         session = self.session
         if session.state != 'terminated':
             session.request_stats()     # for the next refresh

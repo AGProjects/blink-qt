@@ -300,7 +300,6 @@ class CallPublisher(QObject):
         self._ended = None          # how our last audio call ended ({"seq", "at", "by", "address"})
         self._rooms_joined = set()  # the podcasts' rooms (session ids) once established: their end is 'remote'
         self._room_started = {}     # room session id: when it was established (epoch s)
-        self._room_counts = {}      # room session id: the packet counters a tick ago (the loss over a tick)
         self._room_quality = {}     # room session id: {rtt, loss_rx, loss_tx} as last measured
         self._bus = None
         self._bus_listening = False
@@ -346,9 +345,8 @@ class CallPublisher(QObject):
         self._publish()
 
     def _measure_rooms(self):
-        """The rooms' quality, every tick (2 s), as a SIP call's: the round trip and what we lost sending (the server's
-        report of our audio: remote-inbound-rtp) and receiving (the feeds' audio: inbound-rtp) since the last tick.
-        The statistics asked now land for the next tick (webrtcbin's get-stats answers later)."""
+        """The rooms' quality, as a SIP call's: each room measures its own (VideoroomSession.quality, every 2 s: the
+        round trip, what we lost sending and receiving); kept here by room for _room_calls."""
         try:
             from blink.webrtc.videoroom import VideoroomManager
             sessions = [session for session in list(VideoroomManager().sessions) if session.state == 'established']
@@ -357,37 +355,10 @@ class CallPublisher(QObject):
         alive = set()
         for session in sessions:
             alive.add(session.id)
-            stats = getattr(session, 'stats', {}) or {}
-            remote = stats.get(('remote-inbound-rtp', 'audio'), {})
-            sent = stats.get(('outbound-rtp', 'audio'), {})
-            counts = {'tx_sent': sent.get('packets-sent'), 'tx_lost': remote.get('packets-lost'), 'rx_received': 0, 'rx_lost': 0}
-            for participant in list(session.feeds.values()):
-                inbound = (getattr(participant, 'stats', {}) or {}).get(('inbound-rtp', 'audio'), {})
-                counts['rx_received'] += inbound.get('packets-received') or 0
-                counts['rx_lost'] += max(0, inbound.get('packets-lost') or 0)
-            before, self._room_counts[session.id] = self._room_counts.get(session.id), counts
-            rtt = remote.get('round-trip-time')
-            quality = {'rtt': int(round(rtt * 1000))} if rtt else {}
-            if before is not None:
-                def loss(lost, total):
-                    try:
-                        lost = counts[lost] - before[lost]
-                        total = counts[total] - before[total] + (lost if total == 'rx_received' else 0)
-                    except TypeError:       # (not there yet)
-                        return None
-                    return round(100.0 * lost / total, 1) if total > 0 and lost > 0 else 0.0
-                for key, (lost, total) in (('loss_tx', ('tx_lost', 'tx_sent')), ('loss_rx', ('rx_lost', 'rx_received'))):
-                    value = loss(lost, total)
-                    if value is not None:
-                        quality[key] = value
+            quality = dict(getattr(session, 'quality', None) or {})
             if quality.get('rtt'):
                 self._room_quality[session.id] = quality
-            try:
-                session.request_stats()
-            except Exception:
-                pass
-        for key in set(self._room_counts) - alive:
-            self._room_counts.pop(key, None)
+        for key in set(self._room_quality) - alive:
             self._room_quality.pop(key, None)
 
     def _fast_tick(self):

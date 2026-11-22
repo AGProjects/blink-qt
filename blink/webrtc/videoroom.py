@@ -39,6 +39,7 @@ signalling or the user interface is handed to the GUI thread.
 
 import re
 import uuid
+from collections import deque
 from time import monotonic
 
 from urllib.parse import quote
@@ -520,6 +521,7 @@ def sip_level_db(level):
     if level <= 0:
         return None
     return (min(level, 127.0) / 127.0 - 1.0) * SIP_LEVEL_DB
+QUALITY_INTERVAL = 2000            # ms between audio quality measures (AG CuteMusic, Conference info graphs)
 LEVEL_INTERVAL = 100 * 1000000 # ns between GStreamer level messages
 
 
@@ -675,6 +677,16 @@ class VideoroomSession(QObject):
         self._black_timer = QTimer(self)
         self._black_timer.setInterval(200)
         self._black_timer.timeout.connect(self._push_black_frame)
+        # the audio quality, measured every QUALITY_INTERVAL while established (as a SIP call's): .quality, the last
+        # {rtt, loss_rx, loss_tx} (AG CuteMusic's mixer), and 10 minutes of it (Conference info's graphs)
+        self.quality = {}
+        self.rtt_history = deque(maxlen=300)
+        self.loss_rx_history = deque(maxlen=300)
+        self.loss_tx_history = deque(maxlen=300)
+        self._quality_counts = None
+        self._quality_timer = QTimer(self)
+        self._quality_timer.setInterval(QUALITY_INTERVAL)
+        self._quality_timer.timeout.connect(self._measure_quality)
         self._establish_timer = QTimer(self)
         self._establish_timer.setSingleShot(True)
         self._establish_timer.setInterval(PUBLISHER_TIMEOUT)
@@ -794,6 +806,11 @@ class VideoroomSession(QObject):
 
     def _set_state(self, state, reason=''):
         self.state = state
+        if state == 'established':
+            self._quality_timer.start()
+            self.request_stats()        # (they land for the first measure)
+        elif state == 'terminated':
+            self._quality_timer.stop()
         self.stateChanged.emit(state, reason)
         # for the MSRP window of the same room: no audio there while the room has ours
         NotificationCenter().post_notification('VideoroomSessionDidChangeState', sender=self, data=NotificationData(state=state, reason=reason, room=self.room))
@@ -1238,6 +1255,45 @@ class VideoroomSession(QObject):
         self.connection.request(dict(sylkrtc='videoroom-invite', session=self.id, participants=uris))
 
     # Statistics, for the info panel
+
+    def _measure_quality(self):
+        """The round trip and what was lost since the last measure: sending (the server's report of our audio:
+        remote-inbound-rtp against outbound-rtp) and receiving (the feeds' audio: inbound-rtp). The statistics asked
+        now land for the next measure (webrtcbin's get-stats answers later). GStreamer reports no concealment."""
+        if self.state != 'established':
+            return
+        remote = self.stats.get(('remote-inbound-rtp', 'audio'), {})
+        sent = self.stats.get(('outbound-rtp', 'audio'), {})
+        counts = {'tx_sent': sent.get('packets-sent'), 'tx_lost': remote.get('packets-lost'), 'rx_received': 0, 'rx_lost': 0}
+        for participant in list(self.feeds.values()):
+            inbound = (getattr(participant, 'stats', {}) or {}).get(('inbound-rtp', 'audio'), {})
+            counts['rx_received'] += inbound.get('packets-received') or 0
+            counts['rx_lost'] += max(0, inbound.get('packets-lost') or 0)
+        before, self._quality_counts = self._quality_counts, counts
+        rtt = remote.get('round-trip-time')
+        quality = {'rtt': int(round(rtt * 1000))} if rtt else {}
+        if before is not None:
+            def loss(lost, total):
+                try:
+                    lost = counts[lost] - before[lost]
+                    total = counts[total] - before[total] + (lost if total == 'rx_received' else 0)
+                except TypeError:       # (not there yet)
+                    return None
+                return round(100.0 * lost / total, 1) if total > 0 and lost > 0 else 0.0
+            for key, (lost, total) in (('loss_tx', ('tx_lost', 'tx_sent')), ('loss_rx', ('rx_lost', 'rx_received'))):
+                value = loss(lost, total)
+                if value is not None:
+                    quality[key] = value
+        if quality.get('rtt'):
+            self.quality = quality
+        if before is not None:
+            self.rtt_history.append(quality.get('rtt', 0))
+            self.loss_rx_history.append(quality.get('loss_rx', 0.0))
+            self.loss_tx_history.append(quality.get('loss_tx', 0.0))
+            if quality.get('loss_rx') or quality.get('loss_tx'):
+                self.log(f'audio over the last {QUALITY_INTERVAL // 1000} s: rtt {quality.get("rtt", 0)} ms, '
+                         f'loss {quality.get("loss_rx", 0.0):.1f}% received, {quality.get("loss_tx", 0.0):.1f}% sent')
+        self.request_stats()
 
     def request_stats(self):
         """Ask every webrtcbin (ours and the feeds') for its statistics; they land in .stats when ready."""
