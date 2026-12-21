@@ -17,7 +17,9 @@ module:
   * as the SHARER, draws the pointers the peer sends over the monitor being
     shared (PointerOverlay) and acks them;
   * as the VIEWER, sends pointers for the video window and reports the acks
-    back to it.
+    back to it;
+  * keeps a bar with a Stop Sharing button on the shared monitor for as long
+    as the screen goes out in a call or a video room (ScreenSharingBar).
 
 Per-call state lives here, keyed by the SIP session, not in the video
 window, so it survives the window being closed and reopened mid-call. The
@@ -31,7 +33,7 @@ import time
 
 from PyQt6.QtCore import Qt, QPointF, QSettings, QTimer, QVariantAnimation
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
-from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMessageBox, QPushButton, QWidget
 
 from application.notification import IObserver, NotificationCenter, NotificationData
 from application.python import Null
@@ -88,6 +90,17 @@ CAMERA_RESOLUTIONS = [(VideoResolution('640x480'), '480p', 0.8),
                       (VideoResolution('1920x1080'), '1080p', 2.5)]
 
 BLUE = QColor(33, 150, 243)
+RED = QColor(255, 59, 48)
+
+SHARING_BAR_TOP = 8             # from the top of the monitor's free area
+SHARING_BAR_DOT = 10
+STOP_TIMEOUT = 8.0              # seconds: the camera should be back by then, Stop is offered again
+
+STOP_BUTTON_STYLE = ('QPushButton { background-color: rgb(255, 59, 48); color: white; border: none; border-radius: 6px;'
+                     ' padding: 4px 12px; font-weight: bold; }'
+                     'QPushButton:hover { background-color: rgb(255, 90, 80); }'
+                     'QPushButton:pressed { background-color: rgb(200, 45, 36); }'
+                     'QPushButton:disabled { background-color: rgb(120, 120, 120); }')
 
 
 def log(text):
@@ -190,6 +203,18 @@ def _videoroom_video():
     return any(session.state not in ('idle', 'terminated') and not session.video_muted for session in module.VideoroomManager().sessions)
 
 
+def _videoroom_names():
+    """The titles of the video rooms our video goes to."""
+    import sys
+    module = sys.modules.get('blink.webrtc.videoroom')
+    if module is None:
+        return []
+    window_module = sys.modules.get('blink.webrtc.videoroomwindow')
+    title = window_module.room_title if window_module is not None else lambda room: room
+    return [title(session.room) for session in module.VideoroomManager().sessions
+            if session.state not in ('idle', 'terminated') and not session.video_muted]
+
+
 def _video_streams(session):
     return [stream for stream in (session.streams or []) if stream.type == 'video'
             and getattr(stream, 'state', None) == 'ESTABLISHED' and hasattr(stream, 'set_encoder_size')]
@@ -277,6 +302,94 @@ class PointerOverlay(QWidget):
         painter.end()
 
 
+# The bar on the shared monitor
+
+class ScreenSharingBar(QWidget):
+    """'You are sharing your screen with X  [Stop Sharing]', above the other
+    windows of the shared monitor. The video window is out of the way while
+    the screen is shared and not every desktop shows that it is, so this
+    tells the user that the screen is visible, and how to stop. It can be
+    moved, not closed. A Wayland client can neither place a window nor keep
+    it above the others: there it is an ordinary small window (the call
+    drawer has a Stop Sharing button too).
+    """
+
+    def __init__(self, callback):
+        flags = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool |
+                 Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.wayland = QGuiApplication.platformName().startswith('wayland')
+        if not self.wayland:
+            flags |= Qt.WindowType.X11BypassWindowManagerHint     # above full screen windows, on every workspace
+        super(ScreenSharingBar, self).__init__(None, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setWindowTitle(translate('screen_share', 'Screen sharing'))
+        self.label = QLabel(self)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setStyleSheet('QLabel { color: white; background: transparent; }')
+        self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)      # drags the bar
+        self.stop_button = QPushButton(translate('screen_share', 'Stop Sharing'), self)
+        self.stop_button.setStyleSheet(STOP_BUTTON_STYLE)
+        self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.stop_button.clicked.connect(lambda: callback())
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14 + SHARING_BAR_DOT + 10, 7, 8, 7)
+        layout.setSpacing(14)
+        layout.addWidget(self.label)
+        layout.addWidget(self.stop_button)
+        self.placed_on = None           # the geometry of the monitor it was put on
+        self.drag_offset = None
+
+    def show_sharing(self, screen, text, stopping):
+        area = screen.geometry() if screen is not None else None
+        changed = text != self.label.text() or stopping == self.stop_button.isEnabled() or not self.isVisible()
+        if not changed and area == self.placed_on:
+            return
+        self.label.setText(text)
+        self.stop_button.setEnabled(not stopping)
+        self.stop_button.setText(translate('screen_share', 'Stopping...') if stopping else translate('screen_share', 'Stop Sharing'))
+        self.adjustSize()
+        if area is not None and (area != self.placed_on or not self.isVisible()):
+            # top centre; after that it stays where the user puts it
+            free = screen.availableGeometry()
+            self.placed_on = area
+            self.move(free.x() + (free.width() - self.width()) // 2, free.y() + SHARING_BAR_TOP)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(28, 28, 28, 245))
+        painter.drawRoundedRect(self.rect(), 10, 10)
+        painter.setBrush(RED)
+        painter.drawEllipse(14, (self.height() - SHARING_BAR_DOT) // 2, SHARING_BAR_DOT, SHARING_BAR_DOT)
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.wayland:
+            if self.windowHandle() is not None:
+                self.windowHandle().startSystemMove()
+        else:
+            self.drag_offset = event.globalPosition().toPoint() - self.pos()
+
+    def mouseMoveEvent(self, event):
+        if self.drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self.drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self.drag_offset = None
+
+    def closeEvent(self, event):
+        event.ignore()          # Alt+F4 does not hide that the screen is shared
+
+
 def _close(first, second, slack=2):
     return abs(first[0] - second[0]) <= slack and abs(first[1] - second[1]) <= slack
 
@@ -355,6 +468,12 @@ class ScreenShareManager(object, metaclass=Singleton):
     def __init__(self):
         self.calls = {}
         self.overlay = None
+        self.sharing_bar = None
+        self.stopping = False               # the user stopped, the camera is not back yet
+        self.stop_timer = QTimer()
+        self.stop_timer.setSingleShot(True)
+        self.stop_timer.setInterval(int(STOP_TIMEOUT * 1000))
+        self.stop_timer.timeout.connect(self._stop_finished)
         self.capture_wanted = False         # asked the desktop for the screen, not on the wire yet
         self.device_before_share = None     # settings.video.device to put back
         self.device_at_call_start = None    # settings.video.device when the first of the current calls started
@@ -378,6 +497,7 @@ class ScreenShareManager(object, metaclass=Singleton):
             handler(notification.sender, notification.data)
         except Exception as e:
             ActivityLog().error('[screen sharing] %s handler failed: %s' % (notification.name, e))
+        self.update_sharing_bar()
 
     # queries for the video window
 
@@ -396,14 +516,17 @@ class ScreenShareManager(object, metaclass=Singleton):
         return bool(state is not None and state.peer_sharing and state.peer_capabilities
                     and SP.CAP_POINTER in state.peer_capabilities)
 
+    def supports_screen_request(self, session):
+        """The peer advertised that it can be asked for its screen."""
+        state = self.calls.get(session)
+        capabilities = (state.peer_capabilities or []) if state is not None else []
+        return SP.CAP_SCREEN_SHARING in capabilities and SP.CAP_SCREEN_REQUEST in capabilities
+
     def can_request_screen(self, session):
         """The peer can send a screen and understands being asked, the call has
         video, and neither side is sharing already."""
         state = self.calls.get(session)
-        capabilities = (state.peer_capabilities or []) if state is not None else []
-        return bool(state is not None
-                    and SP.CAP_SCREEN_SHARING in capabilities
-                    and SP.CAP_SCREEN_REQUEST in capabilities
+        return bool(state is not None and self.supports_screen_request(session)
                     and session.state == 'connected' and _video_established(session)
                     and not state.peer_sharing and not state.sharing_signalled)
 
@@ -494,6 +617,46 @@ class ScreenShareManager(object, metaclass=Singleton):
         ui_settings().remove(CAMERA_BEFORE_KEY)
         for state in self.calls.values():
             state.awaiting_share = False
+
+    def end_sharing(self):
+        """Stop Sharing, wherever it was clicked. The device closes in another
+        thread: a second click meanwhile must not lose the camera to go back to."""
+        if self.stopping:
+            return
+        log('stopped by the user')
+        if _local_on_screen():
+            self.stopping = True
+            self.stop_timer.start()
+        self.stop_sharing()
+        self.update_sharing_bar()
+
+    def _stop_finished(self):
+        self.stop_timer.stop()
+        self.stopping = False
+        self.update_sharing_bar()
+
+    def update_sharing_bar(self):
+        try:
+            self._update_sharing_bar()
+        except Exception as e:
+            ActivityLog().error('[screen sharing] cannot update the sharing bar: %s' % e)
+
+    def _update_sharing_bar(self):
+        names = []
+        if _local_on_screen():
+            names = [self._peer_name(session) for session in self.calls
+                     if session.state == 'connected' and _video_established(session)] + _videoroom_names()
+        if not names:
+            if self.sharing_bar is not None and self.sharing_bar.isVisible():
+                self.sharing_bar.hide()
+            return
+        if len(names) == 1:
+            text = translate('screen_share', 'You are sharing your screen with %s') % names[0]
+        else:
+            text = translate('screen_share', 'You are sharing your screen in %d calls') % len(names)
+        if self.sharing_bar is None:
+            self.sharing_bar = ScreenSharingBar(self.end_sharing)
+        self.sharing_bar.show_sharing(_shared_qscreen(screen_capture_info()), text, self.stopping)
 
     # sending
 
@@ -586,6 +749,9 @@ class ScreenShareManager(object, metaclass=Singleton):
     # the desktop's answer, the capture going on
 
     def _SH_PollTimerTimeout(self):
+        self.update_sharing_bar()       # which monitor it is, and the rooms our video goes to
+        if self.stopping:
+            return      # the capture is gone before the camera is back: not stopped from the desktop
         info = screen_capture_info()
         state = info['state']
         if state != self.polled_state:
@@ -769,6 +935,8 @@ class ScreenShareManager(object, metaclass=Singleton):
 
     def _NH_VideoDeviceDidChangeCamera(self, sender, data):
         on_screen = _local_on_screen()
+        if not on_screen:
+            self._stop_finished()
         self._resize_encoders()
         for session in list(self.calls):
             self._update_sharing(session)
@@ -917,7 +1085,7 @@ class ScreenShareManager(object, metaclass=Singleton):
                           translate('screen_share', '%s would like to see your screen.') % self._peer_name(session),
                           QMessageBox.StandardButton.NoButton, parent)
         box.setInformativeText(translate('screen_share', 'If you accept, everything on the screen you pick, notifications and other applications included, '
-                                                         'becomes visible until you pick a camera again.'))
+                                                         'becomes visible until you click Stop Sharing in the bar at the top of the screen, or under the call in the main window.'))
         accept = box.addButton(translate('screen_share', 'Accept'), QMessageBox.ButtonRole.AcceptRole)
         box.addButton(translate('screen_share', 'Reject'), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(accept)

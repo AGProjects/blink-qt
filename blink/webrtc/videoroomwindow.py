@@ -62,16 +62,6 @@ def _icon_more(painter):
     painter.restore()
 
 
-def _icon_screen(painter):
-    """A monitor."""
-    pen = painter.pen()
-    screen = QPainterPath()
-    screen.addRoundedRect(QRectF(3, 2, 18, 11.5), 1.8, 1.8)
-    painter.strokePath(screen, pen)
-    painter.drawLine(QPointF(12, 13.5), QPointF(12, 16.5))
-    painter.drawLine(QPointF(8, 16.8), QPointF(16, 16.8))
-
-
 def _icon_mixer(painter):
     """The Mixer button's icon: a stereo LED VU meter, two columns of LEDs lit green, yellow, red from the bottom (the
     left one higher), the unlit ones dim -- AG CuteMusic's mixer at a glance. Its colours its own, not the bar's tint."""
@@ -98,7 +88,6 @@ def _icon_mixer(painter):
 
 
 ICONS.setdefault('mixer', _icon_mixer)
-ICONS.setdefault('screen', _icon_screen)
 ICONS.setdefault('hand', _icon_hand)
 ICONS.setdefault('more', _icon_more)
 HAND_COLOR = QColor(255, 196, 0)
@@ -1969,7 +1958,7 @@ class VideoroomWindow(QWidget):
 
     def _stop_screen(self):
         from blink.screen_share import ScreenShareManager
-        ScreenShareManager().stop_sharing()
+        ScreenShareManager().end_sharing()
 
     def _update_mixer_button(self):
         """The Mixer button: there while AG Podcast Mixer is the input."""

@@ -7,13 +7,13 @@ segmented bar floating at the bottom, which fades out when the mouse rests.
 
 The bar, left to right: Mute, Camera (a menu: preview, swap, stop video, aspect
 ratio, the resolution the camera is sent at (applied to the call at once),
-then the cameras), Chat (opens the call in the MSRP sessions window),
+then the cameras), Screen (a menu: share ours, stop, request the other party's:
+screen_share.py), Chat (opens the call in the MSRP sessions window),
 Screenshot, Record, Full screen, Info (the call info panel in the main window)
 and End, last and in red. Hold is not on the bar (as on macOS) but is in the
 right-click menu. While the other party shares a screen and draws pointers on
 it, a Pointer button shows: with it on, a click on the picture points there on
-their screen. The Camera menu offers Request Screen when they can share theirs,
-and "My screen" among the cameras shares ours (screen_share.py).
+their screen.
 
 The thumbnail is placed from three things only: the corner the user chose, its
 size as a fraction of the window's width and the camera's shape; it is laid out
@@ -52,7 +52,7 @@ from blink.logging import ActivityLog
 from blink import screen_pointer
 from blink.resources import Resources, ui_settings
 from blink.camera_formats import resolution_support, usable_cameras
-from blink.screen_share import ScreenShareManager
+from blink.screen_share import ScreenShareManager, STOP_BUTTON_STYLE
 from blink.util import call_in_gui_thread, run_in_gui_thread, translate
 from blink.widgets.video import VideoSurface
 
@@ -245,10 +245,21 @@ def _icon_pointer(painter):
         painter.drawLine(QPointF(ax, ay), QPointF(bx, by))
 
 
+def _icon_screen(painter):
+    """A monitor."""
+    pen = painter.pen()
+    screen = QPainterPath()
+    screen.addRoundedRect(QRectF(3, 2, 18, 11.5), 1.8, 1.8)
+    painter.strokePath(screen, pen)
+    painter.drawLine(QPointF(12, 13.5), QPointF(12, 16.5))
+    painter.drawLine(QPointF(8, 16.8), QPointF(16, 16.8))
+
+
 ICONS = {
     'mic': _icon_mic,
     'mic.slash': lambda painter: _icon_mic(painter, slash=True),
     'camera': _icon_camera,
+    'screen': _icon_screen,
     'chat': _icon_chat,
     'screenshot': _icon_screenshot,
     'record': _icon_record,
@@ -1057,7 +1068,24 @@ class DockedVideoPanel(QWidget):
         self.undock_button.setStyleSheet('QPushButton { background-color: rgba(0, 0, 0, 115); border: 1px solid rgba(255, 255, 255, 40); border-radius: 6px; }'
                                          'QPushButton:hover { background-color: rgba(0, 0, 0, 170); }')
         self.undock_button.clicked.connect(self.undockRequested)
+        self.stop_sharing_button = QPushButton(translate('video_window', 'Stop Sharing'), self)
+        self.stop_sharing_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_sharing_button.setToolTip(translate('video_window', 'You are sharing your screen: go back to the camera'))
+        self.stop_sharing_button.setStyleSheet(STOP_BUTTON_STYLE)
+        self.stop_sharing_button.clicked.connect(self._SH_StopSharingButtonClicked)
+        self.stop_sharing_button.hide()
         self.my_video_view.firstFrame.connect(lambda width, height: self.my_video_view.layout_in_parent())
+
+    def _SH_StopSharingButtonClicked(self):
+        ScreenShareManager().end_sharing()
+
+    def update_sharing(self):
+        """Stop Sharing while our screen is what we send. The bar on the shared monitor has it
+        too, but not every desktop keeps that one above the other windows."""
+        self.stop_sharing_button.setVisible(local_is_screen())
+        self.stop_sharing_button.adjustSize()
+        self.stop_sharing_button.move(self.undock_button.x() + self.undock_button.width() + 8, self.undock_button.y())
+        self.stop_sharing_button.raise_()
 
     def height_for_width(self, width):
         size = picture_size(self.video_view.producer)
@@ -1071,6 +1099,7 @@ class DockedVideoPanel(QWidget):
         self.video_view.mirror = not local_is_screen()
         self.video_view.producer = local
         self.undock_button.raise_()
+        self.update_sharing()
 
     def set_producers(self, remote, local):
         self.video_view.mirror = False
@@ -1081,6 +1110,7 @@ class DockedVideoPanel(QWidget):
         self.my_video_view.setVisible(local is not None)
         self.my_video_view.raise_()
         self.undock_button.raise_()
+        self.update_sharing()
         self.my_video_view.layout_in_parent()
 
     def release_remote(self):
@@ -1090,6 +1120,7 @@ class DockedVideoPanel(QWidget):
     def set_camera(self, producer):
         self.my_video_view.mirror = not local_is_screen()
         self.my_video_view.producer = producer
+        self.update_sharing()
         self.my_video_view.layout_in_parent()
 
     def release(self):
@@ -1104,6 +1135,7 @@ class DockedVideoPanel(QWidget):
         super(DockedVideoPanel, self).resizeEvent(event)
         self.video_view.setGeometry(self.rect())
         self.undock_button.move(MY_VIDEO_MARGIN, MY_VIDEO_MARGIN)
+        self.update_sharing()
         self.my_video_view.layout_in_parent()
 
     def mouseDoubleClickEvent(self, event):
@@ -1222,6 +1254,8 @@ class VideoWindow(QWidget):
         self.mute_button = bar.add_segment('mic', translate('video_window', 'Mute'))
         self.camera_button = bar.add_segment('camera', translate('video_window', 'Camera'))
         self.camera_button.setToolTip(translate('video_window', 'Video and camera'))
+        self.screen_button = bar.add_segment('screen', translate('video_window', 'Screen'))
+        self.screen_button.setToolTip(translate('video_window', 'Share my screen or request the remote one'))
         self.chat_button = bar.add_segment('chat', translate('video_window', 'Chat'))
         self.chat_button.setToolTip(translate('video_window', 'Show the conversation; the video moves under the call in the main window'))
         self.pointer_button = bar.add_segment('pointer', translate('video_window', 'Pointer'))
@@ -1239,6 +1273,7 @@ class VideoWindow(QWidget):
 
         self.mute_button.clicked.connect(self._SH_MuteButtonClicked)
         self.camera_button.clicked.connect(self._SH_CameraButtonClicked)
+        self.screen_button.clicked.connect(self._SH_ScreenButtonClicked)
         self.chat_button.clicked.connect(self._SH_ChatButtonClicked)
         self.pointer_button.clicked.connect(self._SH_PointerButtonClicked)
         self.screenshot_button.clicked.connect(self._SH_ScreenshotButtonClicked)
@@ -1582,6 +1617,7 @@ class VideoWindow(QWidget):
         self.chat_button.setEnabled(session.items.audio is not None)
         self.screenshot_button.setEnabled(self.main_view_has_picture)
         self.update_pointer_button(tile=False)
+        self.update_screen_button()
         self.info_button.setVisible(session.items.audio is not None)
         self.info_button.setEnabled(session.items.audio is not None)
         self.call_bar.tile()
@@ -1642,10 +1678,34 @@ class VideoWindow(QWidget):
         session = self.blink_session
         if session is None or self.ending or self.docked or session.items.audio is None:
             return
+        pane_visible = self._message_pane_visible()
         if self._dock_keeping_state():
+            self._docked_for_sharing = True
+            self._pane_visible_at_sharing = pane_visible
             self.log('Sharing the screen: video moved under the call in the main window')
 
+    def _message_pane_visible(self):
+        try:
+            return QApplication.instance().main_window.message_pane_action.isChecked()
+        except AttributeError:
+            return False
+
+    def _undock_after_screen_sharing(self):
+        """The sharing is over: the window it had moved into the drawer comes back, unless the
+        user opened the message pane meanwhile (closing that brings it back)."""
+        if not self.docked or not self._docked_for_sharing or self.ending or local_is_screen():
+            return
+        self._docked_for_sharing = False
+        session = self.blink_session
+        if session is None or 'video' not in session.streams:
+            return
+        if self._message_pane_visible() and not self._pane_visible_at_sharing:
+            return
+        self.undock()
+
     _undocked_state = None
+    _docked_for_sharing = False
+    _pane_visible_at_sharing = False
     _watching_message_pane = False
 
     def _SH_MessagePaneToggled(self, visible):
@@ -1721,6 +1781,7 @@ class VideoWindow(QWidget):
         if not self.docked:
             return
         self.docked = False
+        self._docked_for_sharing = False
         self._stop_watching_message_pane()
         main_window, session_list = self._main_session_list()
         item = self.blink_session.items.audio if self.blink_session is not None else None
@@ -1833,13 +1894,6 @@ class VideoWindow(QWidget):
         swap.setChecked(self.swapped)
         swap.setEnabled(connected)
         menu.addAction(translate('video_window', 'Stop Video'), self.remove_video).setEnabled(session.state == 'connected' and 'video' in session.streams)
-        sip_session = self._sip_session()
-        if sip_session is not None:
-            manager = ScreenShareManager()
-            pending = manager.screen_request_pending(sip_session)
-            if pending or manager.can_request_screen(sip_session):
-                menu.addAction(translate('video_window', 'Requesting Screen...') if pending else translate('video_window', 'Request Screen'),
-                               self._SH_RequestScreenTriggered).setEnabled(connected and not pending)
 
         aspect_menu = menu.addMenu(translate('video_window', 'Aspect Ratio'))
         group = QActionGroup(aspect_menu)
@@ -1873,8 +1927,7 @@ class VideoWindow(QWidget):
 
         menu.addSeparator()
         try:
-            devices = SIPApplication.engine.video_devices
-            cameras = usable_cameras(devices) + [device for device in devices if screen_pointer.is_screen_device(device)]
+            cameras = [camera for camera in usable_cameras(SIPApplication.engine.video_devices) if not screen_pointer.is_screen_device(camera)]
         except AttributeError:
             cameras = []
         settings = SIPSimpleSettings()
@@ -1882,22 +1935,59 @@ class VideoWindow(QWidget):
             current = SIPApplication.video_device.real_name
         except AttributeError:
             current = settings.video.device
-        if ScreenShareManager().capture_wanted:
-            current = screen_pointer.SCREEN_DEVICE_NAME     # the desktop is asking which one
         if not cameras:
             menu.addAction(translate('video_window', 'No Camera')).setEnabled(False)
         camera_group = QActionGroup(menu)
-        # the cameras, then the screen
-        for camera in sorted(cameras, key=lambda name: (screen_pointer.is_screen_device(name), screen_pointer.screen_index(name) or 0, name.lower())):
+        for camera in sorted(cameras, key=lambda name: name.lower()):
             action = menu.addAction(camera)
             action.setCheckable(True)
             action.setChecked(camera == current)
             action.triggered.connect(lambda checked, camera=camera: self.select_camera(camera))
             camera_group.addAction(action)
-            if screen_pointer.is_screen_device(camera):
-                action.setToolTip(translate('video_window', 'Send your screen instead of the camera'))
+        self._exec_segment_menu(menu, self.camera_button)
 
-        button = self.camera_button
+    def _SH_ScreenButtonClicked(self):
+        """Share our screen or stop, ask for the other party's."""
+        session = self.blink_session
+        if session is None:
+            return
+        manager = ScreenShareManager()
+        connected = self.connected and session.streams.get('video') is not None
+        menu = QMenu(self)
+        if manager.sharing:
+            menu.addAction(translate('video_window', 'Stop Sharing My Screen'), manager.end_sharing).setEnabled(not manager.stopping)
+        else:
+            try:
+                screens = sorted((device for device in SIPApplication.engine.video_devices if screen_pointer.is_screen_device(device)),
+                                 key=screen_pointer.screen_index)
+            except AttributeError:
+                screens = []
+            if len(screens) > 1:
+                for screen in screens:
+                    action = menu.addAction(translate('video_window', 'Share %s') % screen)
+                    action.triggered.connect(lambda checked, screen=screen: self.select_camera(screen))
+                    action.setEnabled(connected)
+            else:
+                # with several monitors the desktop asks which one
+                action = menu.addAction(translate('video_window', 'Share My Screen'))
+                action.triggered.connect(lambda checked: self.select_camera(screens[0]))
+                action.setEnabled(connected and bool(screens))
+        sip_session = self._sip_session()
+        if sip_session is not None and manager.supports_screen_request(sip_session):
+            pending = manager.screen_request_pending(sip_session)
+            menu.addSeparator()
+            menu.addAction(translate('video_window', 'Requesting Screen...') if pending else translate('video_window', 'Request Remote Screen'),
+                           self._SH_RequestScreenTriggered).setEnabled(connected and not pending and not manager.sharing
+                                                                       and manager.can_request_screen(sip_session))
+        self._exec_segment_menu(menu, self.screen_button)
+
+    def update_screen_button(self):
+        if local_is_screen():
+            self.screen_button.configure('screen', translate('video_window', 'Sharing'), tint=GREEN)
+        else:
+            self.screen_button.configure('screen', translate('video_window', 'Screen'))
+
+    def _exec_segment_menu(self, menu, button):
         position = button.mapToGlobal(QPoint(0, 0))
         size = menu.sizeHint()
         # above the bar, it sits at the bottom of the window
@@ -2345,12 +2435,15 @@ class VideoWindow(QWidget):
             panel = self._main_session_list()[1].video_panel
             if panel is not None:
                 panel.show_preview(new_camera)
-        if self.docked:
-            self._main_session_list()[1].video_camera_changed(new_camera)
-            return
         on_screen = local_is_screen()
         started_sharing = on_screen and not self.local_was_screen
         self.local_was_screen = on_screen
+        self.update_screen_button()
+        if self.docked:
+            self._main_session_list()[1].video_camera_changed(new_camera)
+            if not on_screen and self._docked_for_sharing:
+                QTimer.singleShot(0, self._undock_after_screen_sharing)     # once this camera change is through
+            return
         if started_sharing and self.isVisible():
             # out of the way of what is being shared: into the drawer under the call, as for
             # the message pane (once this camera change is through)
