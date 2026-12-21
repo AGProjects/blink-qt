@@ -777,6 +777,14 @@ class MainWindow(base_class, ui_class):
                 self.resize(list_width, self.height())
             ActivityLog().info('[ui] Message pane closed')
 
+    def close_empty_message_pane(self, reason):
+        """Close the message pane when no conversation is selected in it: with a video or a shared screen
+        starting it would only take up room. A pane that shows a conversation stays."""
+        if not self.message_pane_action.isChecked() or self.message_pane.key is not None:
+            return
+        ActivityLog().info(f'[ui] Message pane without a conversation closed: {reason}')
+        self.set_message_pane_visible(False)
+
     def _lock_width(self, width):
         """Hold the window at the contact list's width, so the window drag that squeezed the pane out stops acting on it.
 

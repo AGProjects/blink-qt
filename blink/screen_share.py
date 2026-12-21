@@ -469,6 +469,7 @@ class ScreenShareManager(object, metaclass=Singleton):
         self.calls = {}
         self.overlay = None
         self.sharing_bar = None
+        self.sharing_announced = False      # the sharing going on was acted upon (see _update_sharing_bar)
         self.stopping = False               # the user stopped, the camera is not back yet
         self.stop_timer = QTimer()
         self.stop_timer.setSingleShot(True)
@@ -647,6 +648,7 @@ class ScreenShareManager(object, metaclass=Singleton):
             names = [self._peer_name(session) for session in self.calls
                      if session.state == 'connected' and _video_established(session)] + _videoroom_names()
         if not names:
+            self.sharing_announced = False
             if self.sharing_bar is not None and self.sharing_bar.isVisible():
                 self.sharing_bar.hide()
             return
@@ -657,6 +659,11 @@ class ScreenShareManager(object, metaclass=Singleton):
         if self.sharing_bar is None:
             self.sharing_bar = ScreenSharingBar(self.end_sharing)
         self.sharing_bar.show_sharing(_shared_qscreen(screen_capture_info()), text, self.stopping)
+        if not self.sharing_announced:
+            self.sharing_announced = True
+            main_window = getattr(QApplication.instance(), 'main_window', None)
+            if main_window is not None:
+                main_window.close_empty_message_pane('screen sharing started')
 
     # sending
 

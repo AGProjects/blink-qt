@@ -1343,6 +1343,9 @@ class VideoroomWindow(QWidget):
         window = cls.windows.get(session)
         if window is None:
             window = cls.windows[session] = cls(session)
+            main_window = getattr(QApplication.instance(), 'main_window', None)
+            if main_window is not None:
+                main_window.close_empty_message_pane('video conference started')
         return window
 
     def __init__(self, session):

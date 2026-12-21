@@ -1709,7 +1709,8 @@ class VideoWindow(QWidget):
     _watching_message_pane = False
 
     def _SH_MessagePaneToggled(self, visible):
-        if not visible:
+        # while the screen is shared the window stays out of the way: it comes back when that ends
+        if not visible and not (self._docked_for_sharing and local_is_screen()):
             self.undock()
 
     def _stop_watching_message_pane(self):
@@ -2118,6 +2119,9 @@ class VideoWindow(QWidget):
         self.connected = True
         if not first_time:
             return
+        main_window = getattr(QApplication.instance(), 'main_window', None)
+        if main_window is not None:
+            main_window.close_empty_message_pane('video call started')
         # The camera moves to the thumbnail before it leaves the main view: with no renderer
         # left on it the SDK stops it, and starting it again soon after makes libv4l2 fail
         # with "error setting pixformat: Device or resource busy".
