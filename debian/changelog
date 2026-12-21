@@ -1,3 +1,23 @@
+blink (7.5.0) unstable; urgency=medium
+
+  * Added Screen button to the video call window to share my screen or request
+    the remote one
+  * Added bar with Stop Sharing on the shared monitor while the screen is shared
+  * Added Stop Sharing button to the video in the call drawer
+  * Restore the video window when screen sharing ends
+  * Fix video window not moving out of the way when sharing the screen again
+  * Fix losing the previous camera when stopping screen sharing twice
+  * Added Show video to the audio tile menu to bring the video window to front
+  * Close the message pane without a conversation when video or screen sharing
+    starts
+  * Added round trip time, packet loss and audio gaps graphs to conference info
+  * Added info button to WebRTC conferences in the audio drawer
+  * Use hold instead of mute for WebRTC conferences in the audio drawer
+  * Fix audio gaps in podcasts under high latency
+  * Fix missing file needed by WebRTC conferences in the audio drawer
+
+ -- Adrian Georgescu <ag@ag-projects.com>  Mon, 21 Dec 2026 11:27:00 -0300
+
 blink (7.4.0) unstable; urgency=medium
 
   * Added Join Podcast with stereo audio over WebRTC
