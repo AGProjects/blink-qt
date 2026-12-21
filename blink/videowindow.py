@@ -53,7 +53,7 @@ from blink import screen_pointer
 from blink.resources import Resources, ui_settings
 from blink.camera_formats import resolution_support, usable_cameras
 from blink.screen_share import ScreenShareManager, STOP_BUTTON_STYLE
-from blink.util import call_in_gui_thread, run_in_gui_thread, translate
+from blink.util import bring_to_front, call_in_gui_thread, run_in_gui_thread, translate
 from blink.widgets.video import VideoSurface
 
 
@@ -2509,6 +2509,21 @@ class VideoWindowManager(object):
 
     def window_for(self, blink_session):
         return self.windows.get(blink_session)
+
+    def show_window(self, blink_session):
+        """The video window in front, as asked for by the user: from behind other windows, out of the
+        taskbar, out of the call drawer, or before the remote picture has arrived."""
+        window = self.windows.get(blink_session)
+        if window is None or window.ending:
+            return
+        if window.docked:
+            window.undock()
+        elif not window.isVisible():
+            self._SH_OpenRequested(window)
+        else:
+            if window.isMinimized():
+                window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized)      # full screen or maximized as before
+            bring_to_front(window)
 
     @run_in_gui_thread
     def handle_notification(self, notification):

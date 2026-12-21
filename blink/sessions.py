@@ -3736,6 +3736,7 @@ class AudioSessionListView(QListView):
         self.actions.add_audio = QAction(translate('audio_session', "Add audio"), self, triggered=self._AH_AddAudio)
         self.actions.remove_audio = QAction(translate('audio_session', "Remove audio"), self, triggered=self._AH_RemoveAudio)
         self.actions.add_video = QAction(translate('audio_session', "Add video"), self, triggered=self._AH_AddVideo)
+        self.actions.show_video = QAction(translate('audio_session', "Show video"), self, triggered=self._AH_ShowVideo)
         self.actions.remove_video = QAction(translate('audio_session', "Remove video"), self, triggered=self._AH_RemoveVideo)
         self.actions.share_my_screen = QAction(translate('audio_session', "Share my screen"), self, triggered=self._AH_ShareMyScreen)
         self.actions.request_screen = QAction(translate('audio_session', "Request screen"), self, triggered=self._AH_RequestScreen)
@@ -3776,8 +3777,11 @@ class AudioSessionListView(QListView):
                 menu.addAction(self.actions.remove_audio)
             if 'video' not in stream_types:
                 menu.addAction(self.actions.add_video)
-            elif stream_types != {'video'}:
-                menu.addAction(self.actions.remove_video)
+            else:
+                if QApplication.instance().video_window_manager.window_for(blink_session) is not None:
+                    menu.addAction(self.actions.show_video)
+                if stream_types != {'video'}:
+                    menu.addAction(self.actions.remove_video)
             if 'chat' not in stream_types:
                 menu.addAction(self.actions.send_messages)
                 menu.addAction(self.actions.add_chat)
@@ -4227,6 +4231,12 @@ class AudioSessionListView(QListView):
                 session.blink_session.add_stream(StreamDescription('video'))
             else:
                 session.blink_session.add_streams([StreamDescription('video'), StreamDescription('audio')])
+
+    def _AH_ShowVideo(self):
+        selected_indexes = self.selectedIndexes()
+        if selected_indexes:
+            session = selected_indexes[0].data(Qt.ItemDataRole.UserRole)
+            QApplication.instance().video_window_manager.show_window(session.blink_session)
 
     def _AH_RemoveVideo(self):
         selected_indexes = self.selectedIndexes()
