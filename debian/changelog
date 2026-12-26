@@ -1,3 +1,9 @@
+blink (7.5.1) unstable; urgency=medium
+
+  * Buh fixes
+
+ -- Adrian Georgescu <ag@ag-projects.com>  Sat, 26 Dec 2026 11:23:47 -0300
+
 blink (7.5.0) unstable; urgency=medium
 
   * Added Screen button to the video call window to share my screen or request
