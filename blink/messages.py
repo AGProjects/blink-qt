@@ -54,6 +54,7 @@ from blink.journal import FIRST_SYNC_MARKER, KNOWN_INERT_CONTENT_TYPES, is_file_
 from blink.logging import ActivityLog, JournalLog, MessagingTrace as log
 from blink.resources import ApplicationData, Resources, load_ui_type
 from blink.sessions import SessionManager, StreamDescription, IncomingDialogBase
+from blink.streams.message import bare_address, peer_key_file
 from blink.uris import bare_instance_id, canonical_uri, placeholder_instance_id
 from blink.util import call_in_gui_thread, call_later, run_in_gui_thread, translate
 
@@ -363,15 +364,16 @@ def _header_text(headers, name):
 
 
 class BlinkMessage(MSRPChatMessage):
-    __slots__ = 'id', 'disposition', 'is_secure', 'direction', 'metadata'
+    __slots__ = 'id', 'disposition', 'is_secure', 'direction', 'metadata', 'peer_uri'
 
-    def __init__(self, content, content_type, sender=None, recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None, disposition=None, is_secure=False, direction=None, metadata=None):
+    def __init__(self, content, content_type, sender=None, recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None, disposition=None, is_secure=False, direction=None, metadata=None, peer_uri=None):
         super(BlinkMessage, self).__init__(content, content_type, sender, recipients, courtesy_recipients, subject, timestamp, required, additional_headers)
         self.id = id if id is not None else str(uuid.uuid4())
         self.disposition = disposition
         self.is_secure = is_secure
         self.direction = direction
         self.metadata = metadata    # cleartext side-band (CPIM agp.Metadata, journal metadata): location v2, call records
+        self.peer_uri = peer_uri    # the other party's address it was exchanged with (a contact can have several)
 
 
 # MSRP chat messages are kept in history like SIP messages, by the same id on both ends: the
@@ -446,14 +448,14 @@ class OutgoingMessage(object):
     __ignored_content_types__ = {IsComposingDocument.content_type, IMDNDocument.content_type}  # Content types to ignore in notifications
     __disabled_imdn_content_types__ = {'text/pgp-public-key', 'text/pgp-private-key', 'application/sylk-api'}.union(__ignored_content_types__)  # Content types to ignore in notifications
 
-    def __init__(self, account, contact, content, content_type='text/plain', recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None, session=None, use_cpim=True, skip_journal=False, sessionless=False, on_result=None, extra_sip_headers=None):
+    def __init__(self, account, contact, content, content_type='text/plain', recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None, session=None, use_cpim=True, skip_journal=False, sessionless=False, on_result=None, extra_sip_headers=None, uri=None):
         self.lookup = None
         self.on_result = on_result          # on_result(code, reason) once: the final answer, or code None when it could not be sent
         self.sessionless = sessionless     # sent without a conversation, straight to the account's proxy
         self.skip_journal = skip_journal
         self.extra_sip_headers = list(extra_sip_headers or [])
         self.account = account
-        self.uri = contact.uri.uri
+        self.uri = self._destination(contact, session, uri)
         self.content_type = content_type
         self.content = content
         self.id = id if id is not None else str(uuid.uuid4())
@@ -468,9 +470,67 @@ class OutgoingMessage(object):
         self.dns_failed_reason = None
         self.use_cpim = use_cpim and can_use_cpim(content_type)
 
+    @staticmethod
+    def _destination(contact, session, uri=None):
+        """The address a message goes to: the one asked for, else the one messages of its conversation
+        go to (BlinkSession.message_address), else the contact's default one. The key, the route and the
+        history row go by it. A Bonjour neighbour is reached at the address it has on the network now."""
+        if getattr(contact, 'type', None) == 'bonjour' or getattr(session, 'remote_instance_id', None):
+            return contact.uri.uri
+        if uri:
+            return str(uri)
+        if session is not None and session.contact is not None and session.contact.settings is contact.settings:
+            return session.message_address or contact.uri.uri
+        return contact.uri.uri
+
+    @property
+    def _is_to_session_address(self):
+        """Whether it goes where the messages of its conversation go now."""
+        session = self.session
+        return session is not None and (bool(session.remote_instance_id) or bare_address(self.uri) == bare_address(session.message_address))
+
+    @property
+    def _host(self):
+        host = self.sip_uri.host
+        return (host.decode() if isinstance(host, bytes) else str(host)).lower()
+
+    @property
+    def _can_use_session_routes(self):
+        """The routes of the session are for one domain: without a proxy of ours, a message to an
+        address in another one needs its own."""
+        session = self.session
+        if not session.routes or session.account != self.account:
+            return False
+        if not isinstance(self.account, Account) or self.account.sip.outbound_proxy is not None or self.account.sip.always_use_my_proxy:
+            return True
+        host = session.routes_host or session.uri.host
+        return (host.decode() if isinstance(host, bytes) else str(host)).lower() == self._host
+
+    def _exchange_keys(self):
+        """Before the first message to an address: send it our public key, and ask for its own when we have none."""
+        session = self.session
+        if self.content_type == 'text/pgp-public-key' or session.contact is None or session.contact.settings is not self.contact.settings:
+            return      # a request to our own account's server is not to the other party
+        address = bare_address(self.uri)
+        if address in session.message_key_exchanges and session.routes:
+            return
+        session.message_key_exchanges.add(address)
+        stream = session.fake_streams.get('messages')
+        if stream and session.account.sms.enable_pgp and stream.can_decrypt:
+            directory = os.path.join(SIPSimpleSettings().chat.keys_directory.normalized, 'private')
+            filename = os.path.join(directory, f'{session.account.id}')
+
+            with open(f'{filename}.pubkey', 'rb') as f:
+                public_key = f.read().decode()
+            public_key_message = OutgoingMessage(session.account, self.contact, str(public_key), 'text/pgp-public-key', session=session, uri=self.uri)
+            MessageManager()._send_message(public_key_message)
+        if stream and self.account is not BonjourAccount() and self.account.sms.enable_pgp and stream.remote_key_for(self.uri) is None:
+            lookup_message = OutgoingMessage(self.account, self.contact, 'Public key request', 'application/sylk-api-pgp-key-lookup', session=session, uri=self.uri)
+            lookup_message.send()
+
     @property
     def message(self):
-        return BlinkMessage(self.content, self.content_type, self.account, timestamp=self.timestamp, id=self.id, is_secure=self.is_secure, direction='outgoing')
+        return BlinkMessage(self.content, self.content_type, self.account, timestamp=self.timestamp, id=self.id, is_secure=self.is_secure, direction='outgoing', peer_uri=str(self.uri))
 
     def _report(self, code, reason):
         callback, self.on_result = self.on_result, None
@@ -523,9 +583,10 @@ class OutgoingMessage(object):
                     return
 
                 if not self._disabled_imdn_content_type:
-                    if self.account.sms.enable_pgp and stream.can_encrypt:
+                    remote_key = stream.remote_key_for(self.uri)
+                    if self.account.sms.enable_pgp and stream.private_key is not None and remote_key is not None:
                         try:
-                            content = stream.encrypt(self.content, self.content_type)
+                            content = stream.encrypt(self.content, self.content_type, remote_key=remote_key, use_otr=self._is_to_session_address)
                         except Exception as e:
                             reason = f"Encryption error {str(e)}"
                             data = NotificationData(originator='remote', reason=reason, id=self.id, code=None)
@@ -595,7 +656,8 @@ class OutgoingMessage(object):
             notification_center = NotificationCenter()
             notification_center.post_notification('BlinkMessageIsPending', sender=self.session, data=NotificationData(message=self.message, id=self.id))
 
-        if self.session.routes and self.session.account == self.account:
+        if self._can_use_session_routes:
+            self._exchange_keys()
             self._send()
         else:
             self._lookup()
@@ -620,22 +682,11 @@ class OutgoingMessage(object):
                 self._send(routes)
                 return
 
-            # TODO: Figure out how now to send a public key when required, not always on start of the first message in the session -Tijmen
-            if self.content_type != 'text/pgp-public-key' and not self.session.routes:
-                stream = self.session.fake_streams.get('messages')
-                if stream and self.session.account.sms.enable_pgp and stream.can_decrypt:
-                    directory = os.path.join(SIPSimpleSettings().chat.keys_directory.normalized, 'private')
-                    filename = os.path.join(directory, f'{self.session.account.id}')
-
-                    with open(f'{filename}.pubkey', 'rb') as f:
-                        public_key = f.read().decode()
-                    public_key_message = OutgoingMessage(self.session.account, self.contact, str(public_key), 'text/pgp-public-key', session=self.session)
-                    MessageManager()._send_message(public_key_message)
-                if stream and self.account is not BonjourAccount() and self.account.sms.enable_pgp and not stream.can_encrypt:
-                    lookup_message = OutgoingMessage(self.account, self.contact, 'Public key request', 'application/sylk-api-pgp-key-lookup', session=self.session)
-                    lookup_message.send()
-            self.session.routes = routes
-            self._send()
+            self._exchange_keys()
+            if self._is_to_session_address or not self.session.routes:
+                self.session.routes = routes
+                self.session.routes_host = self._host
+            self._send(routes)
 
     def _NH_DNSLookupDidFail(self, notification):
         notification.center.remove_observer(self, sender=notification.sender)
@@ -767,6 +818,7 @@ class InternalOTROutgoingMessage(OutgoingMessage):
         if notification.sender is self.lookup:
             routes = notification.data.result
             self.session.routes = routes
+            self.session.routes_host = self._host
             self._send()
 
     def _NH_DNSLookupDidFail(self, notification):
@@ -817,6 +869,7 @@ class MessageManager(object, metaclass=Singleton):
     def __init__(self):
         self.sessions = []
         self._own_message_ids = OrderedDict()  # ids of messages sent by this device, to recognise their replicated copies
+        self._message_peers = OrderedDict()     # {id of a received message: the address it came from}: where its receipts go
         self._own_upload_ids = OrderedDict()   # transfer ids of files this device uploads: the server sends their message, back to us too
         self.journal_receipts = {}      # {account id: {message id: state}}, collected in a first sync
         self.quitting = False           # set at once on SIPApplicationWillEnd: the journal import stops (JournalInterrupted)
@@ -877,7 +930,7 @@ class MessageManager(object, metaclass=Singleton):
             return
 
         directory = settings.chat.keys_directory.normalized
-        filename = os.path.join(directory, id + '.pubkey')
+        filename = os.path.join(directory, bare_address(id) + '.pubkey')       # peer_key_file finds it in any spelling
         makedirs(directory)
         if self._quiet_public_key(None, id):
             self._bulk_keys_saved += 1
@@ -930,6 +983,13 @@ class MessageManager(object, metaclass=Singleton):
                     log.info('Show PGP import panel')
 
         return False
+
+    def _note_message_peer(self, message):
+        """Remember where a received message came from: its receipts go there, not to the address
+        the conversation is on."""
+        self._message_peers[message.id] = message.peer_uri
+        while len(self._message_peers) > self.seen_message_ids_size:
+            self._message_peers.popitem(last=False)
 
     def _handle_incoming_message(self, message, session, account=None):
         notification_center = NotificationCenter()
@@ -2199,9 +2259,9 @@ class MessageManager(object, metaclass=Singleton):
                 read = None
         MessageHistory.add_from_server_history(account, remote_uri, history_message, state=state, encryption=encryption, batched=True, read=read)
 
-    def _journal_sender(self, account, message, contact):
+    def _journal_sender(self, account, message, contact, contact_uri):
         if message['direction'] == 'incoming':
-            return ChatIdentity(SIPURI.parse(f'sip:{contact.uri.uri}'), contact.name)
+            return ChatIdentity(SIPURI.parse(f'sip:{contact_uri.uri}'), contact.name)
         return account
 
     def _journal_file_transfer(self, account, message, content_type, first_sync, contacts):
@@ -2216,11 +2276,11 @@ class MessageManager(object, metaclass=Singleton):
         new_body = FTHTTPDocument.create(file=[FileInfo(file_size=document.get('filesize'), file_name=document['filename'], content_type=document.get('filetype'),
                                                         url=document.get('url'), until=until, hash=file_hash)])
         is_secure = str(document['filename']).endswith('.asc')
-        history_message = BlinkMessage(new_body.decode(), FTHTTPDocument.content_type, self._journal_sender(account, message, contact),
+        history_message = BlinkMessage(new_body.decode(), FTHTTPDocument.content_type, self._journal_sender(account, message, contact, contact_uri),
                                        timestamp=self._journal_timestamp(message), id=message['message_id'],
-                                       disposition=message.get('disposition'), direction=message['direction'], is_secure=is_secure)
+                                       disposition=message.get('disposition'), direction=message['direction'], is_secure=is_secure, peer_uri=contact_uri.uri)
         # the entry's state is final (a file the user opened on another device is displayed)
-        self._journal_store(account, message, history_message, contact.uri.uri, encryption='OpenPGP' if is_secure else None, state=message.get('state') or 'accepted')
+        self._journal_store(account, message, history_message, contact_uri.uri, encryption='OpenPGP' if is_secure else None, state=message.get('state') or 'accepted')
         if message['direction'] == 'incoming':
             contacts[contact.uri.uri] += 1
         # a first sync only stores: an open conversation loads what was stored from history
@@ -2242,9 +2302,9 @@ class MessageManager(object, metaclass=Singleton):
             return 'file transfer notices skipped'
         from blink.contacts import URIUtils
         contact, contact_uri = URIUtils.find_contact(message['contact'])
-        history_message = BlinkMessage(content, message['content_type'], self._journal_sender(account, message, contact),
+        history_message = BlinkMessage(content, message['content_type'], self._journal_sender(account, message, contact, contact_uri),
                                        timestamp=self._journal_timestamp(message), id=message['message_id'],
-                                       disposition=message.get('disposition'), direction=message['direction'])
+                                       disposition=message.get('disposition'), direction=message['direction'], peer_uri=contact_uri.uri)
         encryption = self.check_encryption(history_message.content_type, history_message.content)
         self._journal_store(account, message, history_message, message['contact'], encryption=encryption, state=message.get('state'))
         if message['direction'] == 'incoming':
@@ -2253,6 +2313,8 @@ class MessageManager(object, metaclass=Singleton):
         # the background decryption opens what is encrypted
         session = None if first_sync else self._journal_session(contact)
         if session is not None:
+            if message['direction'] == 'incoming':
+                self._note_message_peer(history_message)
             # a first sync replays history: its senders got their receipts from the devices that were there
             if not first_sync and message['direction'] == 'incoming' and 'positive-delivery' in (history_message.disposition or ()):
                 self.send_imdn_message(session, history_message.id, history_message.timestamp, 'delivered')
@@ -2288,9 +2350,9 @@ class MessageManager(object, metaclass=Singleton):
             return 'failed'
         from blink.contacts import URIUtils
         contact, contact_uri = URIUtils.find_contact(message['contact'])
-        history_message = BlinkMessage(message.get('content') or '', message['content_type'], self._journal_sender(account, message, contact),
+        history_message = BlinkMessage(message.get('content') or '', message['content_type'], self._journal_sender(account, message, contact, contact_uri),
                                        timestamp=self._journal_timestamp(message), id=message['message_id'],
-                                       disposition=message.get('disposition'), direction=message['direction'], metadata=message.get('metadata'))
+                                       disposition=message.get('disposition'), direction=message['direction'], metadata=message.get('metadata'), peer_uri=contact_uri.uri)
         self._journal_store(account, message, history_message, message['contact'], state=message.get('state'))
         if content_type == LOCATION_CONTENT_TYPE:
             tick = location_storage_fields(history_message.content, history_message.metadata)
@@ -2383,7 +2445,7 @@ class MessageManager(object, metaclass=Singleton):
         account = request.account
         from blink.contacts import URIUtils
         contact, contact_uri = URIUtils.find_contact(account.uri)
-        outgoing_message = OutgoingMessage(account, contact, message, 'text/pgp-private-key')
+        outgoing_message = OutgoingMessage(account, contact, message, 'text/pgp-private-key', uri=account.id)
         self._send_message(outgoing_message)
 
     def _offer_key_generation(self, account, scenario, session=None):
@@ -2967,7 +3029,9 @@ class MessageManager(object, metaclass=Singleton):
         if timestamp.tzinfo is tzutc():
             timestamp = timestamp.replace(tzinfo=timezone.utc).astimezone(tzlocal())
         timestamp = str(timestamp)
-        message = BlinkMessage(body, content_type, sender, timestamp=timestamp, id=message_id, disposition=disposition, direction='incoming', metadata=metadata)
+        message = BlinkMessage(body, content_type, sender, timestamp=timestamp, id=message_id, disposition=disposition, direction='incoming', metadata=metadata, peer_uri=contact_uri.uri)
+        if x_replicated_message is Null:
+            self._note_message_peer(message)
 
         if x_replicated_message is not Null:
             message.sender = account
@@ -2984,7 +3048,7 @@ class MessageManager(object, metaclass=Singleton):
         if journal_action(content_type) == 'inert' and content_type.lower() not in (FTHTTPDocument.content_type, IMDNDocument.content_type):
             # stored as it is and never unread, without opening a conversation: locations, metadata
             # companions, call records and types this version does not know (not shown, for now)
-            remote_uri = contact_instance_id(contact, contact_uri) or contact.uri.uri
+            remote_uri = contact_instance_id(contact, contact_uri) or contact_uri.uri
             notification_center.post_notification('BlinkGotHistoryMessage', sender=account,
                                                   data=NotificationData(remote_uri=remote_uri, message=message, encryption=encryption, state='accepted'))
             known = content_type.lower() in KNOWN_INERT_CONTENT_TYPES
@@ -3088,7 +3152,7 @@ class MessageManager(object, metaclass=Singleton):
             # the server's message for a file this device uploaded: it completes the local copy
             # (its URL and expiry), it is not a new message
             notification_center.post_notification('BlinkGotHistoryMessage', sender=account,
-                                                  data=NotificationData(remote_uri=contact.uri.uri, message=message, state='accepted',
+                                                  data=NotificationData(remote_uri=contact_uri.uri, message=message, state='accepted',
                                                                         encryption='OpenPGP' if body and '.asc' in body else None))
             return
 
@@ -3126,7 +3190,7 @@ class MessageManager(object, metaclass=Singleton):
                                                           sender=blink_session,
                                                           data=NotificationData(message=message, account=account))
 
-                    history_message_data = NotificationData(remote_uri=contact.uri.uri,
+                    history_message_data = NotificationData(remote_uri=contact_uri.uri,
                                                             message=message,
                                                             state='accepted',
                                                             encryption='OpenPGP' if file.encrypted else None)
@@ -3155,7 +3219,7 @@ class MessageManager(object, metaclass=Singleton):
             return
 
         if x_replicated_message or account is not blink_session.account:
-            history_message_data = NotificationData(remote_uri=contact.uri.uri,
+            history_message_data = NotificationData(remote_uri=contact_uri.uri,
                                                     message=message,
                                                     encryption=encryption,
                                                     state='accepted')
@@ -3252,8 +3316,7 @@ class MessageManager(object, metaclass=Singleton):
                 if not at or not user or not domain or account_manager.has_account(address):
                     continue
                 addresses.add(f'{user}@{domain.lower()}')
-        keys_directory = SIPSimpleSettings().chat.keys_directory.normalized
-        missing = sorted(address for address in addresses if not os.path.exists(os.path.join(keys_directory, address.replace('/', '_') + '.pubkey')))
+        missing = sorted(address for address in addresses if not os.path.exists(peer_key_file(address)))
         try:
             with open(done, 'w') as marker_file:
                 marker_file.write(f'{ISOTimestamp.now()} {len(missing)} of {len(addresses)} asked for\n')
@@ -3414,7 +3477,7 @@ class MessageManager(object, metaclass=Singleton):
             # shown (and counted unread) as an encrypted message, as one that came before we had a key
             notification_center.post_notification('BlinkGotMessage', sender=session, data=NotificationData(message=message, account=session.account))
 
-        self.send_imdn_message(session, msg_id, message.timestamp, 'error')
+        self.send_imdn_message(session, msg_id, message.timestamp, 'error', uri=getattr(message, 'peer_uri', None) or getattr(message, 'remote_uri', None))
 
     def _NH_BlinkMessageHistoryFailedLocalFound(self, notification):
         log.info('Resending unsent messages...')
@@ -3448,7 +3511,7 @@ class MessageManager(object, metaclass=Singleton):
         try:
             # a view made in this loop for an earlier message of this contact may not be in
             # self.sessions yet: use it rather than making a second one
-            blink_session = created_views.get(contact_uri.uri) or next(session for session in self.sessions if session.contact_uri.uri == contact_uri.uri or (instance_id and instance_id == session.remote_instance_id))
+            blink_session = created_views.get(contact_uri.uri) or next(session for session in self.sessions if session.contact.settings is contact.settings or session.contact_uri.uri == contact_uri.uri or (instance_id and instance_id == session.remote_instance_id))
         except StopIteration:
             log.info(f"Create message view from history for {contact_uri.uri} with instance_id {instance_id}")
             ActivityLog().info(f'[Message with {instance_id or contact_uri.uri}] Conversation opened from message history for account {account.id}')
@@ -3481,7 +3544,7 @@ class MessageManager(object, metaclass=Singleton):
                 return self._upload_again(message, account, contact, contact_uri, envelope)
 
         timestamp = message.timestamp.replace(tzinfo=timezone.utc).astimezone(tzlocal())
-        outgoing_message = OutgoingMessage(account, contact, message.content, message.content_type, timestamp=timestamp, id=message.message_id, session=blink_session)
+        outgoing_message = OutgoingMessage(account, contact, message.content, message.content_type, timestamp=timestamp, id=message.message_id, session=blink_session, uri=contact_uri.uri)
         self._send_message(outgoing_message)
         return True
 
@@ -3561,10 +3624,10 @@ class MessageManager(object, metaclass=Singleton):
         outgoing_message = OutgoingMessage(session.account, session.contact, content, IsComposingDocument.content_type, session=session)
         self._send_message(outgoing_message)
 
-    def send_remove_message(self, session, id, account=None):
+    def send_remove_message(self, session, id, account=None, uri=None):
         if (session.account if account is None else account) is BonjourAccount():
             return  # no server behind a link-local network
-        outgoing_message = OutgoingMessage(session.account if account is None else account, session.contact, id, 'application/sylk-api-message-remove', session=session, use_cpim=False)
+        outgoing_message = OutgoingMessage(session.account if account is None else account, session.contact, id, 'application/sylk-api-message-remove', session=session, use_cpim=False, uri=uri)
         self._send_message(outgoing_message)
 
     def send_message_remove(self, account, contact_uri, message_id):
@@ -3573,20 +3636,21 @@ class MessageManager(object, metaclass=Singleton):
         if account is BonjourAccount() or not account.enabled or not message_id or not contact_uri:
             return False
         from blink.contacts import URIUtils
-        contact, _ = URIUtils.find_contact(contact_uri)
+        contact, address = URIUtils.find_contact(contact_uri)
         if contact is None:
             return False
-        self._send_message(OutgoingMessage(account, contact, message_id, 'application/sylk-api-message-remove', use_cpim=False, sessionless=True))
+        self._send_message(OutgoingMessage(account, contact, message_id, 'application/sylk-api-message-remove', use_cpim=False, sessionless=True, uri=address.uri))
         return True
 
-    def send_conversation_read(self, session):
-        """Tell this account's other devices the conversation was read here. Sent to the
+    def send_conversation_read(self, session, uri=None):
+        """Tell this account's other devices the conversation (with uri, an address of the contact; else the
+        one messages go to) was read here. Sent to the
         server API from the account to itself; the server replicates it to every device
         as application/sylk-conversation-read, this one included (the echo is ignored)."""
         account = session.account
         if account is BonjourAccount():
             return  # no server behind a link-local network
-        contact = str(session.contact.uri.uri)
+        contact = str(uri or session.message_address)
         content = conversation_read_envelope(contact, this_device_id())
         self._own_conversation_reads.note(canonical_uri(contact, account))
         ActivityLog().info(f'[Message with {contact}] Announcing that the conversation was read: {content}')
@@ -3804,15 +3868,16 @@ class MessageManager(object, metaclass=Singleton):
         From the journal (open_only) only through an open conversation, as for a text."""
         session = self._journal_session(contact)
         if session is not None:
-            self.send_imdn_message(session, message.id, message.timestamp, 'delivered', account)
+            self.send_imdn_message(session, message.id, message.timestamp, 'delivered', account, uri=message.peer_uri)
             return
         if open_only or account is BonjourAccount() or not account.sms.use_cpim or not account.sms.enable_imdn or host.default_ip is None:
             return
         if self._before_first_sync(account, message.id, message.timestamp, 'delivered'):
             return
-        content = IMDNDocument.create(message_id=message.id, datetime=message.timestamp, recipient_uri=contact.uri.uri,
+        address = message.peer_uri or contact.uri.uri
+        content = IMDNDocument.create(message_id=message.id, datetime=message.timestamp, recipient_uri=address,
                                       notification=DeliveryNotification('delivered'))
-        self._send_message(OutgoingMessage(account, contact, content, IMDNDocument.content_type, sessionless=True))
+        self._send_message(OutgoingMessage(account, contact, content, IMDNDocument.content_type, sessionless=True, uri=address))
 
     def _before_first_sync(self, account, message_id, timestamp, state):
         """A device never sends a receipt for a message older than the recent days of its first sync
@@ -3835,7 +3900,8 @@ class MessageManager(object, metaclass=Singleton):
             log.debug(f'Message {message_id} imdn {state} not sent: the message ({timestamp}) is older than the first sync of {account.id} ({since})')
         return older
 
-    def send_imdn_message(self, session, id, timestamp, state, account=None):
+    def send_imdn_message(self, session, id, timestamp, state, account=None, uri=None):
+        """A receipt for a message, to the address it came from: uri, else the one noted when it arrived."""
         if host.default_ip is None:
             return
 
@@ -3857,15 +3923,17 @@ class MessageManager(object, metaclass=Singleton):
         elif state == 'error':
             notification = DisplayNotification(state)
 
+        uri = OutgoingMessage._destination(session.contact, session, uri or self._message_peers.get(id))
         content = IMDNDocument.create(message_id=id,
                                       datetime=timestamp,
-                                      recipient_uri=session.contact.uri.uri,
+                                      recipient_uri=uri,
                                       notification=notification)
 
-        outgoing_message = OutgoingMessage(session.account if account is None else account, session.contact, content, IMDNDocument.content_type, session=session)
+        outgoing_message = OutgoingMessage(session.account if account is None else account, session.contact, content, IMDNDocument.content_type, session=session, uri=uri)
         self._send_message(outgoing_message)
 
-    def send_message(self, account, contact, content, content_type='text/plain', recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None):
+    def send_message(self, account, contact, content, content_type='text/plain', recipients=None, courtesy_recipients=None, subject=None, timestamp=None, required=None, additional_headers=None, id=None, uri=None):
+        """uri: the address of the contact it goes to, else the one the conversation is on."""
         blink_session = next(session for session in self.sessions if session.contact.settings is contact.settings)
         if blink_session.remote_instance_id and account is not BonjourAccount():
             # a Bonjour neighbour is only ever reached link-local, never through a SIP account's proxy
@@ -3873,10 +3941,12 @@ class MessageManager(object, metaclass=Singleton):
             account = blink_session.account = BonjourAccount()
         blink_session.last_failed_reason = None
         blink_session.updateTimestamp()
-        outgoing_message = OutgoingMessage(account, contact, content, content_type, recipients, courtesy_recipients, subject, timestamp, required, additional_headers, id, blink_session)
+        outgoing_message = OutgoingMessage(account, contact, content, content_type, recipients, courtesy_recipients, subject, timestamp, required, additional_headers, id, blink_session, uri=uri)
         self._send_message(outgoing_message)
 
-    def create_message_session(self, uri, display_name=None, selected=True):
+    def create_message_session(self, uri, display_name=None, selected=True, move=True):
+        """The conversation with the contact of an address, made when there is none. There is one for all
+        the addresses of a contact: its messages go to this one from here on, unless move is False."""
         from blink.contacts import URIUtils
         contact, contact_uri = URIUtils.find_contact(uri)
         session_manager = SessionManager()
@@ -3900,7 +3970,11 @@ class MessageManager(object, metaclass=Singleton):
                     contact.settings.name = display_name
 
             blink_session = session_manager.create_session(contact, contact_uri, [StreamDescription('messages')], account=account, connect=False, remote_instance_id=instance_id)
+            if move:
+                blink_session.set_message_uri(contact_uri)      # it can be a session that was there already, made again
         else:
+            if move:
+                blink_session.set_message_uri(contact_uri)
             if instance_id and blink_session.account is not BonjourAccount():
                 blink_session.account = BonjourAccount()
                 NotificationCenter().post_notification('BlinkSessionMessageAccountChanged', sender=blink_session)

@@ -39,7 +39,34 @@ def pgp_plaintext(decrypted_message):
     return bytes(contents).decode('utf-8', 'replace')
 
 
-__all__ = ['MessageStream', 'create_account_keys']
+__all__ = ['MessageStream', 'bare_address', 'create_account_keys', 'peer_key_file']
+
+
+def bare_address(address):
+    """An address as keys are kept by: no scheme or parameters, lowercased."""
+    text = str(address or '').strip()
+    for scheme in ('sips:', 'sip:'):
+        if text.lower().startswith(scheme):
+            text = text[len(scheme):]
+            break
+    return text.split(';', 1)[0].split('?', 1)[0].lower()
+
+
+def peer_key_file(address):
+    """The file with the public key of a peer (an address or a Bonjour instance id), whatever case
+    it is spelled in. Keys are saved lowercased; one saved before that is found as it was spelled.
+    The path is returned also when there is no such file yet."""
+    directory = SIPSimpleSettings().chat.keys_directory.normalized
+    name = bare_address(address).replace('/', '_') + '.pubkey'
+    filename = os.path.join(directory, name)
+    if not os.path.exists(filename):
+        try:
+            other = next((entry for entry in os.listdir(directory) if entry.lower() == name), None)
+        except OSError:
+            other = None
+        if other is not None:
+            return os.path.join(directory, other)
+    return filename
 
 
 def create_account_keys(account):
@@ -83,6 +110,7 @@ class MessageStream(object, metaclass=MediaStreamType):
         self.private_key = None
         self.public_key = None
         self.remote_public_key = None
+        self.remote_address = None      # the address remote_public_key was looked for (bare_address)
         self.other_private_keys = []
         self.encryption = OTREncryption(self)
         notification_center = NotificationCenter()
@@ -233,9 +261,11 @@ class MessageStream(object, metaclass=MediaStreamType):
             message.content = content.decode() if isinstance(content, bytes) else content
             return message
 
-    def encrypt(self, content, content_type=None):
-        # print('-- Encrypting message')
-        if self.encryption.active:
+    def encrypt(self, content, content_type=None, remote_key=None, use_otr=True):
+        """Encrypt for the other party: with remote_key, the key of the address the message goes to,
+        else with the key of the conversation's address. An OTR session is with the conversation's
+        address: use_otr is False for a message that goes to another one."""
+        if self.encryption.active and use_otr:
             try:
                 encrypted_content = self.encryption.otr_session.handle_output(content.encode(), content_type)
             except OTRError as e:
@@ -258,7 +288,7 @@ class MessageStream(object, metaclass=MediaStreamType):
 
         sessionkey = cipher.gen_key()
         encrypted_content = self.public_key.encrypt(pgp_message, cipher=cipher, sessionkey=sessionkey)
-        encrypted_content = self.remote_public_key.encrypt(encrypted_content, cipher=cipher, sessionkey=sessionkey)
+        encrypted_content = (remote_key or self.remote_public_key).encrypt(encrypted_content, cipher=cipher, sessionkey=sessionkey)
         del sessionkey
         return str(encrypted_content)
 
@@ -376,7 +406,7 @@ class MessageStream(object, metaclass=MediaStreamType):
         # print('-- Reload PGP keys in stream')
         session = self.blink_session
 
-        self.remote_public_key = self._load_key(session.remote_instance_id or str(session.contact_uri.uri), True)
+        self.load_remote_key()
         self.public_key = self._load_key(str(session.account.id))
         self.private_key = self._load_key(str(session.account.id), public_key=False)
         self.other_private_keys = []
@@ -385,19 +415,37 @@ class MessageStream(object, metaclass=MediaStreamType):
             notification_center = NotificationCenter()
             notification_center.post_notification('MessageStreamPGPKeysDidLoad', sender=self)
 
+    @property
+    def _remote_id(self):
+        """What the other party's key is kept by: the instance id of a Bonjour neighbour, else the
+        address messages go to (a file transfer has only the address it goes to)."""
+        session = self.blink_session
+        return session.remote_instance_id or getattr(session, 'message_address', None) or str(session.contact_uri.uri)
+
+    def load_remote_key(self):
+        """Load the key of the address messages go to; none is kept from an address used before."""
+        remote_id = self._remote_id
+        self.remote_public_key = self._load_key(remote_id, True)
+        self.remote_address = bare_address(remote_id)
+
+    def remote_key_for(self, address):
+        """The key to encrypt to this address of the contact with, or None: never another address's."""
+        if self.blink_session.remote_instance_id or bare_address(address) == self.remote_address:
+            return self.remote_public_key
+        return self._load_key(address, True)
+
     def _load_key(self, id, remote=False, public_key=True):
         settings = SIPSimpleSettings()
         loaded_key = None
+        address = id
         id = id.replace('/', '_')
         extension = 'pubkey'
         if not public_key:
             extension = 'privkey'
 
         directory = os.path.join(settings.chat.keys_directory.normalized, 'private')
-        if remote:
-            directory = settings.chat.keys_directory.normalized
 
-        filename = os.path.join(directory, f'{id}.{extension}')
+        filename = peer_key_file(address) if remote else os.path.join(directory, f'{id}.{extension}')
         if not os.path.exists(filename):
             return loaded_key
 
@@ -412,8 +460,8 @@ class MessageStream(object, metaclass=MediaStreamType):
         # print('-- Load PGP keys in stream')
         session = self.blink_session
 
-        if self.remote_public_key is None:
-            self.remote_public_key = self._load_key(session.remote_instance_id or str(session.contact_uri.uri), True)
+        if self.remote_public_key is None or self.remote_address != bare_address(self._remote_id):
+            self.load_remote_key()
 
         if self.public_key is None:
             self.public_key = self._load_key(str(session.account.id))

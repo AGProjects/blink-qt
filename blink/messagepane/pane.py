@@ -595,7 +595,7 @@ class MessagePane(QWidget):
                 continue
             self._displayed_sent.add(item.id)
             ActivityLog().info(f'[Message with {key}] Location request {item.id} seen in the message pane: display confirmed')
-            MessageManager().send_imdn_message(session, item.id, ISOTimestamp(item.timestamp), 'displayed', self._account(item.account_id) or session.account)
+            MessageManager().send_imdn_message(session, item.id, ISOTimestamp(item.timestamp), 'displayed', self._account(item.account_id) or session.account, uri=key)
 
     def _read_conversation(self, key, unread, badge):
         if not unread and not badge:
@@ -620,9 +620,9 @@ class MessagePane(QWidget):
         for item in displayed:
             account = self._account(item.account_id) or session.account
             self._displayed_sent.add(item.id)
-            manager.send_imdn_message(session, item.id, ISOTimestamp(item.timestamp), 'displayed', account)
+            manager.send_imdn_message(session, item.id, ISOTimestamp(item.timestamp), 'displayed', account, uri=key)
         if unread:
-            manager.send_conversation_read(session)
+            manager.send_conversation_read(session, key)
 
     @staticmethod
     def _account(account_id):
@@ -690,11 +690,16 @@ class MessagePane(QWidget):
 
     def _session_for(self, key):
         """The message session of one of the contact's addresses (a conversation key): the chosen
-        address's own, else one to that address (a message shown may be from another address)."""
+        address's own, else the contact's, left on the address it is on: what is sent in it for the
+        other address says so (uri; a message shown may be from another address)."""
         if not key or key == self.key:
             return self._message_session()
         from blink.messages import MessageManager
-        return MessageManager().create_message_session(key, selected=False)
+        return MessageManager().create_message_session(key, selected=False, move=False)
+
+    def _file_uri(self, session):
+        """The contact URI files go to: as for messages, the chosen address; a Bonjour neighbour's is the session's."""
+        return session.contact_uri if session.remote_instance_id else self.uri
 
     def _send_text(self, text):
         if self.key is None:
@@ -804,7 +809,7 @@ class MessagePane(QWidget):
         for path, caption in dialog.plan():
             transfer_id = str(uuid.uuid4())
             try:
-                SessionManager().send_file(session.contact, session.contact_uri, path, transfer_id=transfer_id, account=account)
+                SessionManager().send_file(session.contact, self._file_uri(session), path, transfer_id=transfer_id, account=account)
             except Exception as e:
                 ActivityLog().error(f'[Message with {key}] Sending {path} failed: {e!r}')
                 continue
@@ -1254,11 +1259,13 @@ class MessagePane(QWidget):
         from blink.message_envelopes import METADATA_CONTENT_TYPE, label_envelope
         from blink.messagepane.files import local_file
         from blink.messages import MessageManager
+        from blink.contacts import URIUtils
         from blink.sessions import SessionManager
         if not items:
             return
         try:
-            session = MessageManager().create_message_session(target, selected=False)
+            session = MessageManager().create_message_session(target, selected=False, move=False)
+            target_uri = session.contact_uri if session.remote_instance_id else URIUtils.find_contact(target)[1]
         except Exception as e:
             ActivityLog().error(f'[Message with {target}] Cannot forward to it: {e!r}')
             return
@@ -1269,14 +1276,14 @@ class MessagePane(QWidget):
                 if item.category == 'text':
                     content = item.content if isinstance(item.content, str) else (item.content or b'').decode('utf-8', 'replace')
                     content_type = item.content_type if item.content_type in ('text/plain', 'text/html') else 'text/plain'
-                    MessageManager().send_message(account, session.contact, content, content_type, id=message_id)
+                    MessageManager().send_message(account, session.contact, content, content_type, id=message_id, uri=target_uri.uri)
                 else:
                     path = local_file(item)
-                    SessionManager().send_file(session.contact, session.contact_uri, path, transfer_id=message_id, account=account)
+                    SessionManager().send_file(session.contact, target_uri, path, transfer_id=message_id, account=account)
                     if item.caption:
                         metadata_id = str(uuid.uuid4())
-                        envelope = label_envelope(message_id, metadata_id, item.caption, str(session.contact_uri.uri), ISOTimestamp.now())
-                        MessageManager().send_message(account, session.contact, envelope, METADATA_CONTENT_TYPE, id=metadata_id)
+                        envelope = label_envelope(message_id, metadata_id, item.caption, str(target_uri.uri), ISOTimestamp.now())
+                        MessageManager().send_message(account, session.contact, envelope, METADATA_CONTENT_TYPE, id=metadata_id, uri=target_uri.uri)
             except Exception as e:
                 ActivityLog().error(f'[Message with {target}] Forwarding message {item.id} failed: {e!r}')
                 continue
@@ -1331,7 +1338,7 @@ class MessagePane(QWidget):
             try:
                 session = self._session_for(key)
                 account = self._account(account_id) or session.account
-                MessageManager().send_remove_message(session, message_id, account)
+                MessageManager().send_remove_message(session, message_id, account, uri=key)
             except Exception as e:
                 ActivityLog().warning(f'[Message with {key}] Cannot ask the other party to remove message {message_id}: {e!r}')
         model = self.models.get(self.view_key)
@@ -1351,8 +1358,9 @@ class MessagePane(QWidget):
             session = self._session_for(item.remote_uri)     # the address the picture went to
             account = self._account(item.account_id) or session.account
             metadata_id = str(uuid.uuid4())
-            envelope = label_envelope(item.id, metadata_id, text.strip(), str(session.contact_uri.uri), ISOTimestamp.now())
-            MessageManager().send_message(account, session.contact, envelope, METADATA_CONTENT_TYPE, id=metadata_id)
+            address = item.remote_uri or str(self.uri.uri)
+            envelope = label_envelope(item.id, metadata_id, text.strip(), address, ISOTimestamp.now())
+            MessageManager().send_message(account, session.contact, envelope, METADATA_CONTENT_TYPE, id=metadata_id, uri=address)
         except Exception as e:
             ActivityLog().error(f'[Message with {self.key}] Setting the caption of {item.id} failed: {e!r}')
             return
@@ -1423,7 +1431,7 @@ class MessagePane(QWidget):
             session = self._message_session()
             account = self.header.account or session.account
             transfer_id = str(uuid.uuid4())
-            SessionManager().send_file(session.contact, session.contact_uri, note['path'], transfer_id=transfer_id, account=account)
+            SessionManager().send_file(session.contact, self._file_uri(session), note['path'], transfer_id=transfer_id, account=account)
             peaks = [round(value, 3) for value in waveform_bars(note['peaks'], 100)]
             metadata_id = str(uuid.uuid4())
             envelope = peaks_envelope(transfer_id, metadata_id, {'l': peaks, 'r': []}, None, str(self.uri.uri), ISOTimestamp.now())

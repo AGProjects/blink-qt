@@ -3085,6 +3085,8 @@ class MessageHistory(object, metaclass=Singleton):
 
         if session.remote_instance_id:
             remote_uri = bare_instance_id(session.remote_instance_id)  # a Bonjour neighbour, keyed by its instance id
+        elif getattr(message, 'peer_uri', None):
+            remote_uri = conversation_key(message.peer_uri, session.account)  # the address of the contact it was exchanged with
         else:
             user = session.uri.user
             domain = session.uri.host

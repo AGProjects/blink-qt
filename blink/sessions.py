@@ -565,6 +565,8 @@ class BlinkSession(BlinkSessionBase):
             self.account = None
             self.contact = None
             self.contact_uri = None
+            self.message_uri = None     # the address (contact URI) messages go to, when not contact_uri (set_message_uri)
+            self.message_key_exchanges = set()  # addresses our public key was sent to and theirs asked for
             self.uri = None
             self.remote_instance_id = None
             self.server_conference = ServerConference(self)
@@ -604,10 +606,33 @@ class BlinkSession(BlinkSessionBase):
 
         self._smp_handler = Null
         self.routes = None
+        self.routes_host = None     # the domain routes are for, when a message found them; else that of uri
         self.chat_type = None
         self.last_failed_reason = None
         self._call_descriptions = None      # the streams an outgoing call was started with
         self._audio_only_fallback = False   # this call is the audio only retry of a video call that failed on the camera
+
+    @property
+    def message_address(self):
+        """The address messages of this conversation go to: the one chosen last with set_message_uri,
+        else the one the session was made for. Calls keep to contact_uri."""
+        contact_uri = self.message_uri if self.message_uri is not None else self.contact_uri
+        return str(contact_uri.uri) if contact_uri is not None else None
+
+    def set_message_uri(self, contact_uri):
+        """Send messages to this address of the contact from here on, encrypted with its key."""
+        if contact_uri is None or self.contact_uri is None or self.remote_instance_id:
+            return      # a Bonjour neighbour is reached at the address it has on the network
+        from blink.streams.message import bare_address
+        if bare_address(contact_uri.uri) == bare_address(self.message_address):
+            return
+        stream = self.fake_streams.get('messages')
+        if stream is not None and stream.encryption.active:
+            stream.disable_otr()        # it was negotiated with the previous address
+        self.message_uri = contact_uri
+        if stream is not None:
+            stream.load_remote_key()
+            self.info.streams.messages.update(stream)
 
     def _get_state(self):
         return self.__dict__['state']
@@ -1165,6 +1190,7 @@ class BlinkSession(BlinkSessionBase):
         self.account = None
         self.contact = None
         self.contact_uri = None
+        self.message_uri = None
 
     def _terminate(self, reason, error=False):
         notification_center = NotificationCenter()
@@ -1289,6 +1315,7 @@ class BlinkSession(BlinkSessionBase):
             self._log_dns_lookup(routes)
             if routes:
                 self.routes = routes
+                self.routes_host = None
                 self.state = 'connection/dns_lookup_succeeded'
                 self.info.update(self)
                 self.sip_session = Session(self.account)
