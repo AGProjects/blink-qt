@@ -50,7 +50,7 @@ from blink.message_envelopes import API_FILES_PURGE_CONTENT_TYPE, FILES_PURGE_CO
 from blink.message_envelopes import ADDRESSBOOK_UPDATE_CONTENT_TYPE, CALL_CONTENT_TYPE, call_recording_envelope, FILE_TRANSFER_CONTENT_TYPES, file_transfer_envelope, LOCATION_CONTENT_TYPE, METADATA_CONTENT_TYPE, conversation_read_envelope, conversation_read_marker, foreign_call_record, metadata_link, this_device_id
 from blink.location import storage_fields as location_storage_fields
 from blink import key_escrow
-from blink.journal import FIRST_SYNC_MARKER, KNOWN_INERT_CONTENT_TYPES, is_file_transfer_notice, JournalCache, JournalStats, OwnMarkers, SeenMessageIds, journal_action, parse_payload
+from blink.journal import FIRST_SYNC_MARKER, KNOWN_INERT_CONTENT_TYPES, is_file_transfer_notice, is_local_sender_entry, JournalCache, JournalStats, OwnMarkers, SeenMessageIds, journal_action, parse_payload
 from blink.logging import ActivityLog, JournalLog, MessagingTrace as log
 from blink.resources import ApplicationData, Resources, load_ui_type
 from blink.sessions import SessionManager, StreamDescription, IncomingDialogBase
@@ -2123,6 +2123,8 @@ class MessageManager(object, metaclass=Singleton):
             action = journal_action(content_type)
             if self.seen_message_ids.seen(message.get('message_id'), account.id) or str(message.get('message_id') or '') in stored:
                 outcome = 'duplicates'      # already handled live (or earlier in this run), or already stored
+            elif is_local_sender_entry(message):
+                outcome = '.local senders dropped'
             elif first_sync and action in self.journal_snapshot_skipped:
                 outcome = f'{action.replace("_", " ")} skipped (final state)'
             else:

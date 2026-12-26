@@ -37,6 +37,27 @@ def tearDownModule():
             sys.modules[name] = module
 
 
+class LocalSenderTests(unittest.TestCase):
+    @staticmethod
+    def entry(contact, content_type='text/plain', direction='incoming'):
+        return {'contact': contact, 'content_type': content_type, 'direction': direction}
+
+    def test_dropped(self):
+        for contact in ('mac@mymac.local', 'mac@MyMac.LOCAL', 'x@local', 'x@host.local:5060', 'x@host.local;transport=tcp', 'x@host.local.'):
+            self.assertTrue(journal.is_local_sender_entry(self.entry(contact)), contact)
+        for content_type in ('application/sylk-file-transfer', 'message/imdn', 'text/pgp-public-key', 'application/sylk-location-sharing'):
+            self.assertTrue(journal.is_local_sender_entry(self.entry('mac@mymac.local', content_type)), content_type)
+
+    def test_kept(self):
+        for contact in ('alice@example.com', 'alice.local@example.com', 'x@mylocal', 'x@host.local.example.com', '+31201234567', '', None):
+            self.assertFalse(journal.is_local_sender_entry(self.entry(contact)), contact)
+        self.assertFalse(journal.is_local_sender_entry(self.entry('mac@mymac.local', direction='outgoing')))
+
+    def test_cleanup_still_applies(self):
+        for content_type in ('application/sylk-message-remove', 'application/sylk-conversation-remove', 'application/sylk-conversation-read'):
+            self.assertFalse(journal.is_local_sender_entry(self.entry('mac@mymac.local', content_type)), content_type)
+
+
 class DispatchTests(unittest.TestCase):
     def test_actions(self):
         cases = {'message/imdn': 'receipt',

@@ -247,6 +247,7 @@ class MainWindow(base_class, ui_class):
 
         self.pending_watcher_dialogs = []
         self.unread_messages = {}
+        self.unread_bonjour_keys = set()    # the conversations among them of the Bonjour account
 
         self.mwi_icons = [QIcon(Resources.get('icons/mwi-%d.png' % i)) for i in range(0, 11)]
         self.mwi_icons.append(QIcon(Resources.get('icons/mwi-many.png')))
@@ -2240,6 +2241,7 @@ class MainWindow(base_class, ui_class):
         unread_messages = notification.data.unread_messages
         total = 0
         self.unread_messages = {}
+        self.unread_bonjour_keys = notification.data.bonjour_keys
         for k in unread_messages.keys():
             try:
                 um = self.unread_messages[k]

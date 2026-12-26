@@ -21,7 +21,7 @@ from blink.message_envelopes import (ADDRESSBOOK_UPDATE_CONTENT_TYPE, CALL_CONTE
 
 
 __all__ = ['journal_action', 'parse_payload', 'JournalCache', 'JournalStats', 'SeenMessageIds', 'OwnMarkers', 'IGNORED_CONTENT_TYPES', 'KNOWN_INERT_CONTENT_TYPES', 'MAX_PAGE_ATTEMPTS',
-           'FIRST_SYNC_MARKER', 'is_file_transfer_notice']
+           'FIRST_SYNC_MARKER', 'is_file_transfer_notice', 'is_local_sender_entry']
 
 
 IMDN_CONTENT_TYPE = 'message/imdn'
@@ -54,6 +54,23 @@ def is_file_transfer_notice(content_type, content):
         content = content.decode('utf-8', 'replace')
     content = str(content or '')
     return content.startswith('File transfer available at ') and '/webrtcgateway/filetransfer/' in content
+
+
+# What a journal entry from a .local sender may still do: act on what is already stored
+LOCAL_SENDER_ACTIONS = frozenset(('conversation_remove', 'message_remove', 'messages_bulk_delete', 'files_purge', 'conversation_read', 'ignored'))
+
+
+def is_local_sender_entry(entry):
+    """Whether a journal entry came from an address in the .local domain (user@host.local).
+
+    Such a name exists on one network only: the sender cannot be answered through the server
+    and never gets a contact. What .local means is a convention of the clients the server knows
+    nothing about, so the entry is dropped here. Bonjour messages do not come from a journal."""
+    if entry.get('direction') != 'incoming' or journal_action(entry.get('content_type')) in LOCAL_SENDER_ACTIONS:
+        return False
+    host = str(entry.get('contact') or '').strip().split(';')[0].rpartition('@')[2]
+    host = host.partition(':')[0].rstrip('.').lower()
+    return host == 'local' or host.endswith('.local')
 
 
 def journal_action(content_type):

@@ -4162,6 +4162,25 @@ class DummyContact(object):
         return self.__class__, (self.name, self.uris)
 
 
+class LocalConversationContact(DummyContact):
+    """The contact of a row the Messages group shows for a conversation whose address cannot be
+    in the addressbook (is_fileable_key), so its unread messages can be seen and opened. It is in
+    the contact list of this device only, until Blink quits: never saved, nor a member of the
+    group, which is shared by every device (ContactModel._sync_local_conversations)."""
+
+    def __init__(self, key):
+        super(LocalConversationContact, self).__init__(key, [DummyContactURI(key, default=True)])
+        self.preferred_media = PreferredMedia('messages')
+        self.key = key
+
+    @property
+    def id(self):
+        return self         # not in any manager: a dragged row carries the contact itself
+
+    def __reduce__(self):
+        return self.__class__, (self.key,)
+
+
 class RelocationInfo(object):
     def __init__(self, successor):
         self.successor = successor
@@ -4425,6 +4444,10 @@ class Contact(object):
 
     def __setstate__(self, state):
         contact_id, state = state
+        if isinstance(contact_id, LocalConversationContact):
+            self.settings = contact_id
+            self.__dict__.update(state)
+            return
         if isinstance(contact_id, addressbook.ID):
             group = AllContactsGroup()
         elif isinstance(contact_id, GoogleContactID):
@@ -4689,6 +4712,10 @@ class ContactDetail(object):
 
     def __setstate__(self, state):
         contact_id, state = state
+        if isinstance(contact_id, LocalConversationContact):
+            self.settings = contact_id
+            self.__dict__.update(state)
+            return
         if isinstance(contact_id, addressbook.ID):
             group = AllContactsGroup()
         elif isinstance(contact_id, GoogleContactID):
@@ -5870,6 +5897,7 @@ class ContactModel(QAbstractListModel):
         notification_center.add_observer(self, name='BlinkMessagesGroupShouldPromote')
         notification_center.add_observer(self, name='BlinkConversationPreviewsDidChange')
         notification_center.add_observer(self, name='BlinkUnreadMessagesChanged')
+        notification_center.add_observer(self, name='BlinkMessageHistoryConversationDidRemove')
         notification_center.add_observer(self, name='BlinkGroupSortModeDidChange')
         notification_center.add_observer(self, name='SIPAccountManagerDidAddAccount')
         notification_center.add_observer(self, name='SIPAccountManagerDidRemoveAccount')
@@ -6002,6 +6030,7 @@ class ContactModel(QAbstractListModel):
         group = next((group for group in groups if getattr(group.settings, 'id', None) == MESSAGES_GROUP_ID), None)
         if group is None:
             return
+        self._sync_local_conversations(group)
         total = QApplication.instance().main_window.total_unread_messages
         # the groups sorted by unread messages move their rows; every group's choice may change
         for sorted_group in groups:
@@ -6013,6 +6042,59 @@ class ContactModel(QAbstractListModel):
         if total and groups[0] is not group:
             self.moveGroup(group, groups[0])
             ActivityLog().info(f'[contacts] Moved the Messages group to the top of the contact list: {total} unread messages')
+
+    def _local_conversations(self):
+        return [item for item in self.items if isinstance(item, Contact) and isinstance(item.settings, LocalConversationContact)]
+
+    def _sync_local_conversations(self, group):
+        """Unread messages from an address no contact can be created for (is_fileable_key) get a row
+        in the Messages group, on this device only (LocalConversationContact), else the group counts
+        messages nobody can see. The row stays when they are read, as the conversation is then the
+        selected one, and goes when Blink quits, the conversation is removed or a contact has it.
+        Not for Bonjour conversations, conference rooms and blocked addresses."""
+        main_window = QApplication.instance().main_window
+        wanted = [key for key, count in main_window.unread_messages.items()
+                  if count and key and key not in main_window.unread_bonjour_keys and not is_fileable_key(key)
+                  and not is_instance_id(key) and not placeholder_instance_id(key)
+                  and not is_conference_uri(server_conference_uri(key)) and not is_blocked_address(key) and not ContactTrash.is_purging(key)]
+        local = self._local_conversations()
+        if not wanted and not local:
+            return
+        claimed = set()
+        for item in self.items:
+            if isinstance(item, Contact) and not isinstance(item.settings, LocalConversationContact):
+                claimed.update(item.conversation_keys)
+        shown = set()
+        for item in local:
+            if item.settings.key in claimed:
+                self.removeContact(item)
+            else:
+                shown.add(item.settings.key)
+                index = self.index(self.items.index(item))
+                self.dataChanged.emit(index, index)     # its unread badge
+        for key in wanted:
+            if key in claimed or key in shown:
+                continue
+            contact = Contact(LocalConversationContact(key), group)
+            if key not in contact.conversation_keys:
+                continue            # not an address the conversation would open on
+            try:
+                if URIUtils.find_contact(key)[0].type != 'dummy':
+                    continue        # a neighbour at its address on this network, or a contact
+            except Exception as e:
+                ActivityLog().warning(f'[contacts] No row for the unread messages of {key}: {e!r}')
+                continue
+            self.addContact(contact)
+            ActivityLog().info(f'[contacts] Showing {key} in the Messages group on this device only: it has unread messages and cannot be in the addressbook')
+
+    def _NH_BlinkMessageHistoryConversationDidRemove(self, notification):
+        removed = [item for item in self._local_conversations() if item.settings.key == notification.data.contact]
+        for item in removed:
+            self.removeContact(item)
+        if removed:
+            # what was unread in it is gone too: counted again
+            from blink.history import HistoryManager
+            HistoryManager().message_history.get_unread_messages()
 
     def _log_unread_messages(self, group, total):
         """Which conversation has how many unread messages, and the row of the Messages group

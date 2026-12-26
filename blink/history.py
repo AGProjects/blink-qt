@@ -3413,12 +3413,15 @@ class MessageHistory(object, metaclass=Singleton):
     def get_unread_messages(self):
         try:
             unread_messages = self.unread_counts()
+            # those of the Bonjour account: never shown in the Messages group
+            bonjour_keys = {row[0] for row in self.db.queryAll(f"select distinct remote_uri from {Message.sqlmeta.table} where direction = 'incoming'"
+                                                               f" and read = 0 and account_id = {self.db.sqlrepr(BONJOUR_ACCOUNT_ID)}")}
         except Exception as e:
             ActivityLog().error(f'[db] Counting unread messages failed: {e}')
             return
 
         notification_center = NotificationCenter()
-        notification_center.post_notification('BlinkMessageHistoryUnreadMessagesDidLoad', data=NotificationData(unread_messages=unread_messages))
+        notification_center.post_notification('BlinkMessageHistoryUnreadMessagesDidLoad', data=NotificationData(unread_messages=unread_messages, bonjour_keys=bonjour_keys))
 
     @run_in_thread('db')
     def get_all_contacts(self):
