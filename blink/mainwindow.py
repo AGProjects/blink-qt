@@ -657,6 +657,13 @@ class MainWindow(base_class, ui_class):
         self.window_menu.insertSeparator(first_action)
         self.addAction(self.message_pane_action)     # the shortcut works with the menu bar hidden too
 
+        self.next_unread_action = QAction(translate('main_window', 'Next Unread Conversation'), self)
+        self.next_unread_action.setShortcut('Ctrl+U')
+        self.next_unread_action.setEnabled(False)       # while there is something unread (_NH_BlinkUnreadMessagesChanged)
+        self.next_unread_action.triggered.connect(self._AH_ShowUnreadMessagesActionTriggered)
+        self.window_menu.insertAction(first_action, self.next_unread_action)
+        self.addAction(self.next_unread_action)
+
         # the info panel of a call, under it in the audio panel; from any window (the video window too)
         self.call_info_action = QAction(translate('main_window', 'Call Info'), self)
         self.call_info_action.setShortcut('Ctrl+I')
@@ -1232,10 +1239,14 @@ class MainWindow(base_class, ui_class):
         blink.chat_window.show()
 
     def _AH_ShowUnreadMessagesActionTriggered(self, checked):
-        """The conversation with the newest unread message, in the message pane."""
+        """The conversation with the newest unread message, in the message pane; another one than the
+        selected one if there is, so doing it again goes through all of them."""
         keys = [key for key, count in self.unread_messages.items() if count]
         if not keys:
             return
+        selected = [index.data(Qt.ItemDataRole.UserRole) for index in self.contact_list.selectionModel().selectedIndexes()]
+        shown = {key for item in selected if isinstance(item, Contact) for key in item.conversation_keys}
+        keys = [key for key in keys if key not in shown] or keys
         from blink.history import ConversationPreviews
         times = ConversationPreviews().message_times
         key = max(keys, key=lambda key: (times.get(key) is not None, times.get(key) or 0))
@@ -1246,16 +1257,16 @@ class MainWindow(base_class, ui_class):
         else:
             self.set_message_pane_visible(True)
             self._bring_to_front()
-        ActivityLog().info(f'[Message with {key}] Opened from the new message bar ({len(keys)} conversations with unread messages)')
+        ActivityLog().info(f'[Message with {key}] Opened as the next unread conversation ({len(keys)} left, this one included)')
 
     def _select_conversation_row(self, key):
-        """Select the contact list row of a conversation (in the Messages group if it is there) and return its contact, or None."""
+        """Select the contact list row of a conversation (in the Unread group, else the Messages group, if it is there) and return its contact, or None."""
         model = self.contact_model
         rows = [(position, item) for position, item in enumerate(model.items) if isinstance(item, Contact) and key in item.conversation_keys]
         if not rows:
             return None
-        from blink.contacts import is_messages_group
-        position, contact = next(((position, item) for position, item in rows if is_messages_group(getattr(item.group, 'settings', None))), rows[0])
+        from blink.contacts import is_messages_group, is_unread_group
+        position, contact = min(rows, key=lambda row: (not is_unread_group(row[1].group.settings), not is_messages_group(row[1].group.settings)))
         if self.search_box.text():
             self.search_box.clear()
         self.main_view.setCurrentWidget(self.contacts_panel)
@@ -2186,6 +2197,7 @@ class MainWindow(base_class, ui_class):
         # the count is on the Messages group of the contact list (ContactModel) and on the dock icon,
         # not above the call buttons
         self.open_unread_messages_button.setVisible(False)
+        self.next_unread_action.setEnabled(bool(self.total_unread_messages))
         self.launcher_badge.set_count(self.total_unread_messages)
         self._update_tray_icon(self.total_unread_messages)
 

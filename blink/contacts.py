@@ -100,6 +100,11 @@ def is_messages_group(group_settings):
     return group_settings is not None and (getattr(group_settings, 'id', None) == MESSAGES_GROUP_ID or group_settings is MessageContactsGroup())
 
 
+def is_unread_group(group_settings):
+    """Whether a contact list group is the Unread group (UnreadGroup)."""
+    return isinstance(group_settings, UnreadGroup)
+
+
 def preferred_media_choice(value):
     """A preferred media value reduced to what double-click / Enter can do: 'messages', 'audio'
     or 'video'. Values left from older versions (chat, audio+chat) map to the call they
@@ -2841,6 +2846,19 @@ class MessageContactsGroup(VirtualGroup):
         notification.center.post_notification('VirtualContactDidChange', sender=notification.data)
 
 
+class UnreadGroup(VirtualGroup):
+    """The contacts with unread messages, at the top of the contact list while there are any. It is
+    a view on the other groups, made and filled by the contact model (ContactModel._update_unread_group):
+    on this device only, nothing is moved to it or deleted from it."""
+
+    __id__ = '__unread'
+
+    name = Setting(type=str, default='Unread')
+
+    def __init__(self):
+        VirtualGroupManager().groups[self.id] = self       # a dragged row finds its group there
+
+
 class PreferredMedia(str):
     @property
     def stream_descriptions(self):
@@ -3217,6 +3235,8 @@ def group_default_sort_mode(group_settings):
 
 def group_sort_mode(group_settings):
     """The chosen sort order of a group (the default when none was chosen)."""
+    if is_unread_group(group_settings):
+        return GROUP_SORT_RECENT
     identity = group_sort_identity(group_settings)
     if identity is None:
         return GROUP_SORT_NAME
@@ -3272,6 +3292,8 @@ def activity_time_kind(group_settings):
 def row_time_kind(group_settings):
     """What the time on the right of a contact row is in this group: the activity groups' time
     (activity_time_kind), and the last message in a group sorted by something other than its name."""
+    if is_unread_group(group_settings):
+        return 'message'
     kind = activity_time_kind(group_settings)
     if kind is None and group_sort_identity(group_settings) is not None and group_sort_mode(group_settings) != GROUP_SORT_NAME:
         return 'message'
@@ -4193,7 +4215,7 @@ class Group(object):
 
     virtual = property(lambda self: isinstance(self.settings, VirtualGroup))
 
-    movable = True
+    movable = property(lambda self: not is_unread_group(self.settings))      # always the first
     editable = True
     # the Messages and Deleted groups come back by themselves: not the user's to delete
     deletable = property(lambda self: not self.virtual and not is_messages_group(self.settings) and getattr(self.settings, 'id', None) != DELETED_GROUP_ID)
@@ -4252,7 +4274,7 @@ class Group(object):
     def position(self):
         return self.settings.position
 
-    unread = 0      # the Messages group: unread messages, shown as "Messages (4)" on another background
+    unread = 0      # the Messages and Unread groups: unread messages, shown as "Messages (4)" on another background
 
     def set_unread(self, count):
         if count == self.unread:
@@ -4261,7 +4283,7 @@ class Group(object):
         self._show_unread()
 
     def _show_unread(self):
-        # Messages: its unread messages, on another background; Deleted: how many contacts are in it
+        # Messages, Unread: the unread messages, on another background; Deleted: how many contacts are in it
         widget = self.widget
         if widget is Null:
             return
@@ -4378,7 +4400,7 @@ class Contact(object):
 
     native = property(lambda self: self.type == 'addressbook')
 
-    movable = property(lambda self: self.type == 'addressbook' and not is_managed_group(self.group.settings))
+    movable = property(lambda self: self.type == 'addressbook' and not is_managed_group(self.group.settings) and not is_unread_group(self.group.settings))
     editable = property(lambda self: self.type == 'addressbook')
     # Delete moves an addressbook contact to Deleted from any group, as on macOS (ContactTrash); in Deleted it has its own actions
     deletable = property(lambda self: self.type == 'addressbook' and getattr(self.group.settings, 'id', None) != DELETED_GROUP_ID)
@@ -4974,7 +4996,10 @@ class ContactWidget(base_class, ui_class):
         super(ContactWidget, self).__init__(parent)
         with Resources.directory:
             self.setupUi(self)
-        self.unread_label.setFont(badge_font(self.font()))
+        font = badge_font(self.font())
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(max(font.pointSizeF() - 1, 6))      # smaller than on the session tiles: a row has less room
+        self.unread_label.setFont(font)
         palette = self.info_label.palette()
         for color_group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
             palette.setColor(color_group, QPalette.ColorRole.WindowText, secondary_text_color(QApplication.palette(), color_group))
@@ -5043,7 +5068,7 @@ class ContactWidget(base_class, ui_class):
             # the label only holds the badge's place: ContactDelegate paints it, round and antialiased
             # on the second line, under the time and right-aligned with it
             metrics = QFontMetrics(self.unread_label.font())
-            height = metrics.height() + 2
+            height = metrics.height() + 1
             width = max(height, metrics.horizontalAdvance(self.unread_label.text()) + height // 2 + 2)
             self.unread_label.setFixedSize(width, height)
             self.unread_label.setStyleSheet('color: transparent; background: transparent; padding: 0px;')
@@ -5108,7 +5133,7 @@ class GroupWidget(base_class, ui_class):
         self.name_label.setFont(font)
         self.name_editor.setFont(font)
         self.selected = False
-        self.highlighted = False        # the Messages group with unread messages: another background
+        self.highlighted = False        # the Messages and Unread groups with unread messages: another background
         self.drop_indicator = None
         self._disable_dnd = False
         follow_theme(self)
@@ -5869,6 +5894,12 @@ class ContactModel(QAbstractListModel):
         self.items = ItemList()
         self.deleted_items = []
         self.contact_list = parent.contact_list
+        self._unread_update_timer = QTimer(self)
+        self._unread_update_timer.setSingleShot(True)
+        self._unread_update_timer.setInterval(self.unread_update_delay)
+        self._unread_update_timer.timeout.connect(self._update_unread_group_rows)
+        self.itemsAdded.connect(self.schedule_unread_update)
+        self.itemsRemoved.connect(self.schedule_unread_update)
         self.virtual_group_manager = VirtualGroupManager()
         AddressbookReloadLog().start()
         GroupKindStamper().start()
@@ -5968,7 +5999,7 @@ class ContactModel(QAbstractListModel):
         a call puts Calls (or Tel, Conference) above Messages, a message puts Messages back."""
         if self.state != 'started':
             return
-        groups = self.items[GroupList]
+        groups = self.listed_groups
         if not groups:
             return
         newest_group, newest = None, None
@@ -6025,12 +6056,15 @@ class ContactModel(QAbstractListModel):
 
     def _NH_BlinkUnreadMessagesChanged(self, notification):
         # the unread messages are counted on the Messages group ("Messages (4)", another background),
-        # which comes to the top of the list while there are any
-        groups = self.items[GroupList]
+        # which comes to the top of the list while there are any, under the Unread group
+        groups = self.listed_groups
         group = next((group for group in groups if getattr(group.settings, 'id', None) == MESSAGES_GROUP_ID), None)
+        if group is not None:
+            self._sync_local_conversations(group)
+        self._update_unread_group()
+        self.schedule_unread_update()
         if group is None:
             return
-        self._sync_local_conversations(group)
         total = QApplication.instance().main_window.total_unread_messages
         # the groups sorted by unread messages move their rows; every group's choice may change
         for sorted_group in groups:
@@ -6043,8 +6077,121 @@ class ContactModel(QAbstractListModel):
             self.moveGroup(group, groups[0])
             ActivityLog().info(f'[contacts] Moved the Messages group to the top of the contact list: {total} unread messages')
 
+    @property
+    def listed_groups(self):
+        """The groups the user orders: all but Unread, which is always the first of the list."""
+        return [group for group in self.items[GroupList] if not is_unread_group(group.settings)]
+
+    # The rows of the Unread group are second rows of contacts that are elsewhere in the list. New
+    # ones are shown at once. A row goes a moment after its messages were read, not under the
+    # second click of a double-click. When it is the selected one, the selection goes to the
+    # contact's row in Messages: the message pane follows it, and stays on the conversation.
+    unread_update_delay = 700       # milliseconds, above any double-click interval
+
+    def schedule_unread_update(self, *args):
+        self._unread_update_timer.start()
+
+    def _update_unread_group_rows(self):
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton or self.contact_list.needs_restore:
+            self._unread_update_timer.start()       # a click or a drag is going on
+        else:
+            self._update_unread_group(remove=True)
+
+    def _unread_contacts(self, group):
+        """[(contact settings, unread messages)] for the Unread group: the contact of every
+        conversation with unread messages, as in the Messages group when it is there. A
+        conversation no contact has gets one for this device only (LocalConversationContact)."""
+        counts = {key: count for key, count in QApplication.instance().main_window.unread_messages.items() if count and key}
+        if not counts:
+            return []
+        found, deleted, local = {}, set(), {}
+        for item in self.items:
+            if not isinstance(item, Contact):
+                continue
+            if item.group is group:
+                if isinstance(item.settings, LocalConversationContact):
+                    local[item.settings.key] = item.settings
+                continue
+            keys = item.conversation_keys.intersection(counts)
+            if not keys:
+                continue
+            if getattr(item.group.settings, 'id', None) == DELETED_GROUP_ID:
+                deleted.update(keys)
+                continue
+            for key in keys:
+                if key not in found or (is_messages_group(item.group.settings) and not is_messages_group(found[key].group.settings)):
+                    found[key] = item
+        contacts = OrderedDict()
+        for key, count in counts.items():
+            if key in found:
+                settings = found[key].settings
+            elif key in deleted or self.state != 'started' or is_blocked_address(key) or ContactTrash.is_purging(key):
+                continue            # before the start is over its contact may still be loading
+            else:
+                settings = local.get(key) or LocalConversationContact(key)
+                if key not in Contact(settings, group).conversation_keys:
+                    continue        # not an address the conversation would open on
+            contacts[id(settings)] = (settings, contacts.get(id(settings), (settings, 0))[1] + count)
+        return list(contacts.values())
+
+    def _update_unread_group(self, remove=False):
+        """Bring the Unread group up to date; rows that no longer belong go only with remove. The
+        added and removed signals are not sent: no contact comes or goes with these rows."""
+        if self.contact_list.needs_restore:
+            return      # a drag collapsed the groups: updated after it
+        group = next((group for group in self.items[GroupList] if is_unread_group(group.settings)), None)
+        contacts = self._unread_contacts(group)
+        if group is None:
+            if not contacts:
+                return
+            group = Group(UnreadGroup())
+            self._add_group(group)
+        rows = [item for item in self.items if isinstance(item, Contact) and item.group is group]
+        shown = {id(item.settings) for item in rows}
+        for settings, count in contacts:
+            if id(settings) not in shown:
+                self._add_contact(Contact(settings, group))
+        if remove:
+            wanted = {id(settings) for settings, count in contacts}
+            selected = [index.data(Qt.ItemDataRole.UserRole) for index in self.contact_list.selectionModel().selectedIndexes()]
+            for item in rows:
+                if id(item.settings) in wanted:
+                    continue
+                if any(item is other for other in selected):
+                    if len(selected) > 1:
+                        continue        # one of several selected rows: until the selection changes
+                    if not self._select_other_row(item) and isinstance(item.settings, LocalConversationContact):
+                        continue        # its only row: until another one is selected
+                self._pop_contact(item)
+        rows = [position for position, item in enumerate(self.items) if isinstance(item, Contact) and item.group is group]
+        if not rows:
+            if remove:
+                self._pop_group(group)
+                group.widget = Null
+            return
+        group.set_unread(sum(count for settings, count in contacts))
+        self.dataChanged.emit(self.index(rows[0]), self.index(rows[-1]))    # the unread badges
+
+    def _select_other_row(self, contact):
+        """Move the selection from a row of the Unread group to the row the same contact has in
+        Messages, else in the first group that has it; False if it has none. The list does not
+        scroll to it, so what is left in Unread stays in sight."""
+        rows = [item for item in self.items if isinstance(item, Contact) and item.settings is contact.settings and not is_unread_group(item.group.settings)
+                and getattr(item.group.settings, 'id', None) != DELETED_GROUP_ID]
+        if not rows:
+            return False
+        row = next((item for item in rows if is_messages_group(item.group.settings)), rows[0])
+        selection_model = self.contact_list.selectionModel()
+        auto_scroll = self.contact_list.hasAutoScroll()
+        self.contact_list.setAutoScroll(False)
+        try:
+            selection_model.setCurrentIndex(self.index(self.items.index(row)), selection_model.SelectionFlag.ClearAndSelect)
+        finally:
+            self.contact_list.setAutoScroll(auto_scroll)
+        return True
+
     def _local_conversations(self):
-        return [item for item in self.items if isinstance(item, Contact) and isinstance(item.settings, LocalConversationContact)]
+        return [item for item in self.items if isinstance(item, Contact) and isinstance(item.settings, LocalConversationContact) and not is_unread_group(item.group.settings)]
 
     def _sync_local_conversations(self, group):
         """Unread messages from an address no contact can be created for (is_fileable_key) get a row
@@ -6121,7 +6268,7 @@ class ContactModel(QAbstractListModel):
                 activity.info(f'[contacts]   {key}: {count} unread, {item.name!r} ({state}{note})')
 
     def _NH_BlinkMessagesGroupShouldPromote(self, notification):
-        groups = self.items[GroupList]
+        groups = self.listed_groups
         group = next((group for group in groups if getattr(group.settings, 'id', None) == MESSAGES_GROUP_ID), None)
         if group is None or groups[0] is group:
             return
@@ -6144,7 +6291,9 @@ class ContactModel(QAbstractListModel):
 
     def flags(self, index):
         if index.isValid():
-            return QAbstractListModel.flags(self, index) | Qt.ItemFlag.ItemIsDropEnabled | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsEditable
+            flags = QAbstractListModel.flags(self, index) | Qt.ItemFlag.ItemIsDropEnabled | Qt.ItemFlag.ItemIsEditable
+            item = self.items[index.row()]
+            return flags | Qt.ItemFlag.ItemIsDragEnabled if isinstance(item, Contact) or item.movable else flags
         else:
             return QAbstractListModel.flags(self, index) | Qt.ItemFlag.ItemIsDropEnabled
 
@@ -6199,12 +6348,15 @@ class ContactModel(QAbstractListModel):
             return False
 
     def _DH_ApplicationXBlinkGroupList(self, mime_data, action, index):
-        groups = self.items[GroupList]
+        groups = self.listed_groups
         group = self.items[index.row()] if index.isValid() else groups[-1]
         drop_indicator = group.widget.drop_indicator
         if group.widget.drop_indicator is None:
             return False
-        selected_indexes = self.contact_list.selectionModel().selectedIndexes()
+        if is_unread_group(group.settings):     # nothing goes above it
+            group = groups[0]
+            drop_indicator = self.contact_list.DropIndicatorPosition.AboveItem
+        selected_indexes = [index for index in self.contact_list.selectionModel().selectedIndexes() if not is_unread_group(self.items[index.row()].settings)]
         moved_groups = set(self.items[index.row()] for index in selected_indexes if index.isValid() and self.items[index.row()].movable)
         if group is groups[0] and group in moved_groups:
             drop_group = next(group for group in groups if group not in moved_groups)
@@ -6224,7 +6376,7 @@ class ContactModel(QAbstractListModel):
             drop_group = group
             drop_position = drop_indicator
         items = self._pop_items(selected_indexes)
-        groups = self.items[GroupList]  # get group list again as it changed
+        groups = self.listed_groups  # get group list again as it changed
         if drop_position is self.contact_list.DropIndicatorPosition.AboveItem:
             position = self.items.index(drop_group)
         else:
@@ -6331,6 +6483,7 @@ class ContactModel(QAbstractListModel):
     def _NH_SIPApplicationDidStart(self, notification):
         self.state = 'started'
         self._update_group_positions()
+        self.schedule_unread_update()
 
     def _NH_SIPApplicationWillEnd(self, notification):
         self.state = 'stopping'
@@ -6581,7 +6734,7 @@ class ContactModel(QAbstractListModel):
     def _move_bonjour_group_first(self):
         """With Bonjour the default account its group goes to the top (remembering where it was).
         Not before it is in the list: a profile with only Bonjour gets here before the group is added."""
-        groups = self.items[GroupList]
+        groups = self.listed_groups
         bonjour_group = self.bonjour_group
         if bonjour_group not in groups:
             return
@@ -6711,9 +6864,12 @@ class ContactModel(QAbstractListModel):
         return position
 
     def _find_group_insertion_point(self, group):
+        if is_unread_group(group.settings):
+            return 0
         if group.settings.position is None:
-            return 0  # insert new groups at the top
-        for item in self.items[GroupList]:
+            groups = self.listed_groups
+            return self.items.index(groups[0]) if groups else len(self.items)  # insert new groups at the top, under Unread
+        for item in self.listed_groups:
             if item.relocation_info is None and item.settings.position >= group.settings.position:
                 position = self.items.index(item)
                 break
@@ -6772,7 +6928,9 @@ class ContactModel(QAbstractListModel):
     def _update_group_positions(self):
         if self.state != 'started':
             return
-        groups = self.items[GroupList]
+        groups = self.listed_groups
+        if not groups:
+            return
         bonjour_group = self.bonjour_group
         if bonjour_group is groups[0] and bonjour_group.relocation_info is not None:
             groups.pop(0)
@@ -6817,7 +6975,7 @@ class ContactModel(QAbstractListModel):
         self._update_group_positions()
 
     def moveGroup(self, group, successor):
-        groups = self.items[GroupList]
+        groups = self.listed_groups
         if group not in groups or groups.index(group) + 1 == (groups.index(successor) if successor in groups else len(groups)):
             return
         items = self._pop_group(group)
@@ -6854,7 +7012,8 @@ class ContactModel(QAbstractListModel):
         self._atomic_update(save=removed_members, delete=removed_items)
 
     def iter_contacts(self):
-        return (item for item in self.items if isinstance(item, Contact))
+        # the rows of the Unread group are contacts of the other groups, shown twice
+        return (item for item in self.items if isinstance(item, Contact) and not is_unread_group(item.group.settings))
 
     def iter_groups(self):
         return (item for item in self.items if isinstance(item, Group))
@@ -6912,7 +7071,7 @@ class ContactSearchModel(QSortFilterProxyModel):
         source_model = self.sourceModel()
         source_index = source_model.index(source_row, 0, source_parent)
         item = source_index.data(Qt.ItemDataRole.UserRole)
-        if isinstance(item, Group) or not item.group.virtual:
+        if isinstance(item, Group) or not item.group.virtual or is_unread_group(item.group.settings):
             return False
         if self.messages_mode:
             return bool(self._last_match(item))
@@ -7210,6 +7369,7 @@ class ContactListView(QListView):
             index = selection.indexes()[0] if not selection.isEmpty() else self.model().index(-1)
             selection_model.setCurrentIndex(index, selection_model.SelectionFlag.Select)
         self.context_menu.hide()
+        self.model().schedule_unread_update()      # a read conversation left leaves the Unread group
 
     def contextMenuEvent(self, event):
         model = self.model()
@@ -7388,7 +7548,7 @@ class ContactListView(QListView):
                 menu.addAction(self.actions.transfer_call)
                 self.actions.transfer_call.setEnabled(can_transfer)
 
-            if is_messages_group(contact.group.settings):
+            if is_messages_group(contact.group.settings) or (is_unread_group(contact.group.settings) and contact.type != 'bonjour'):
                 menu.addSeparator()
                 if isinstance(contact.settings, MessageContact):
                     menu.addAction(self.actions.add_item)

@@ -219,6 +219,14 @@ class MessagePane(QWidget):
                 self._switch_address(uri, key)
             self._search_for(search)
             return
+        settings = getattr(contact, 'settings', None)
+        if settings is not None and settings is getattr(self.contact, 'settings', None) and view_key == self.view_key:
+            # the same contact, selected in another group: what is shown and being written stays as it is
+            self.contact = self.header.contact = contact
+            if key != self.key and view_key not in self.chosen_addresses:
+                self._switch_address(uri, key)
+            self._search_for(search)
+            return
         chosen_address = self.chosen_addresses.get(view_key)
         if chosen_address is not None and chosen_address[1] in view_key:
             uri, key = chosen_address
