@@ -611,6 +611,7 @@ class BlinkSession(BlinkSessionBase):
         self.last_failed_reason = None
         self._call_descriptions = None      # the streams an outgoing call was started with
         self._audio_only_fallback = False   # this call is the audio only retry of a video call that failed on the camera
+        self._audio_timed_out = False       # hung up here because no audio was received any more
 
     @property
     def message_address(self):
@@ -1412,7 +1413,13 @@ class BlinkSession(BlinkSessionBase):
         return descriptions
 
     def _NH_SIPSessionDidEnd(self, notification):
-        self._terminate(translate('sessions', 'Call ended') if notification.data.originator == 'local' else translate('sessions', 'Call ended by remote'))
+        if notification.data.originator != 'local':
+            reason = translate('sessions', 'Call ended by remote')
+        elif self._audio_timed_out:
+            reason = translate('sessions', 'Audio timeout')
+        else:
+            reason = translate('sessions', 'Call ended')
+        self._terminate(reason)
 
     def _NH_SIPSessionDidChangeHoldState(self, notification):
         if notification.data.originator == 'remote':
@@ -1532,6 +1539,19 @@ class BlinkSession(BlinkSessionBase):
         stream_info = self.info.streams[notification.sender.type]
         stream_info.ice_status = 'failed'
         notification.center.post_notification('BlinkSessionInfoUpdated', sender=self, data=NotificationData(elements={'media'}))
+
+    def _NH_RTPStreamDidTimeout(self, notification):
+        stream = notification.sender
+        if stream.type != 'audio' or not self.account.rtp.hangup_on_timeout:
+            return
+        if self.state != 'connected/*' or self.local_hold or self.remote_hold:
+            return
+        ActivityLog().warning(f'[call] No audio received from {self.uri} for {SIPSimpleSettings().rtp.timeout}s: hanging up')
+        if 'chat' in self.streams and self.state == 'connected':
+            self.remove_streams([item for item in self.streams if item.type != 'chat'])
+        else:
+            self._audio_timed_out = True
+            self.end()
 
     def _NH_AudioStreamGotDTMF(self, notification):
         digit_map = {'*': 'star'}

@@ -56,6 +56,7 @@ class RTPSettingsExtension(RTPSettings):
     audio_codec_order = Setting(type=AudioCodecList, default=None, nillable=True)
     video_codec_order = Setting(type=VideoCodecList, default=None, nillable=True)
     inband_dtmf = Setting(type=bool, default=True)
+    hangup_on_timeout = Setting(type=bool, default=True)
 
 
 class SIPSettingsExtension(SIPSettings):
